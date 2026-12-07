@@ -61,9 +61,11 @@ they do, `cargo audit --deny warnings` fails on exactly those nine.
 
 The three leptos rows first expired on 2026-10-27 and were renewed on
 2026-12-07 after a re-check: `cargo tree -i` still shows leptos 0.6.15 as the
-only route to each crate, `cargo update --dry-run` offers no compatible update,
-and the only resolution is the leptos ≥0.7 migration, which is a decision
-recorded as open in `docs/adr-drafts/ci-green-options.md`. The renewed rows
+only route to each crate and `cargo update --dry-run` offers no compatible
+update. A leptos ≥0.7 migration would resolve only the `proc-macro-error` row;
+`paste` and `proc-macro-error2` are still pulled in by every published leptos
+tested (see the per-row notes). Whether to schedule that migration is a
+decision recorded as open in `docs/adr-drafts/ci-green-options.md`. The renewed rows
 share the re-look date the four October rows already carry, 2027-01-21, so the
 whole register is re-examined in one sitting rather than one row at a time.
 
