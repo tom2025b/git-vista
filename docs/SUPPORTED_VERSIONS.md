@@ -57,13 +57,16 @@ undocumented once #66 lands.
 `cargo test --workspace` runs the status battery against whatever git is on
 your `PATH`. To add the floor leg, build the floor once and point the test at
 it. About a minute on four cores; `msgfmt` and `tclsh` are not needed to run
-`git status`, so the build skips them:
+`git status`, so the build skips them. `CFLAGS` pins the C standard: 2.32
+predates C23, and GCC 15 (Ubuntu 26.04) defaults to it, where `thread_local`
+is a keyword that `builtin/index-pack.c` uses as a variable name:
 
 ```sh
 floor=$(grep -oP '^## Git: \K[0-9]+\.[0-9]+' docs/SUPPORTED_VERSIONS.md)
 src=$(mktemp -d)
 git clone --depth 1 -b "v${floor}.0" https://github.com/git/git "$src/git"
 make -C "$src/git" -j"$(nproc)" prefix="$HOME/.cache/gv-git-floor" \
+  CFLAGS='-g -O2 -Wall -std=gnu17' \
   NO_GETTEXT=1 NO_TCLTK=1 NO_CURL=1 NO_EXPAT=1 NO_PERL=1 NO_PYTHON=1 install
 ```
 
