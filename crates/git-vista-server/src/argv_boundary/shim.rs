@@ -12,8 +12,12 @@
 //! source; keep doing that in any comment added here too, or a prose mention
 //! reads as a new, unreviewed spawn site.
 
+// Only the `#[cfg(unix)]` test below uses these; an unconditional import is an
+// `unused_imports` warning — a `-D warnings` failure — on Windows.
+#[cfg(unix)]
 use std::path::Path;
 
+#[cfg(unix)]
 use super::code_only;
 
 /// The shim `exec`s and **never forks**.
