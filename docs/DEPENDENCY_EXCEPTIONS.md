@@ -48,16 +48,19 @@ pulled in by the latest Linux Secret Service backend selected by `keyring`.
 None are listed because a vulnerability was found in this tree; they are listed
 because `--deny warnings` treats "unmaintained" as build-failing.
 
-**Known gap, 2026-12-07:** the same run also reports nine "unsound" notices
-(RUSTSEC-2026-0574 through RUSTSEC-2026-0582) against a single crate,
-`heapless` 0.8.0, which `faster-hex` 0.10.1 pins under the `gix = "=0.84.0"`
-pin in `crates/git-vista-git/Cargo.toml`; the patched release is 0.9.4, a
-different semver major, and no compatible update exists. Those nine are **not
-yet in this register**: the session that renewed the rows below could not
-write `.cargo/audit.toml`, and a row here without its ignore entry fails the
-cross-check by design. The drafted rows and the matching `ignore` lines are in
-`docs/adr-drafts/ci-green-options.md` §4, ready to land as one commit. Until
-they do, `cargo audit --deny warnings` fails on exactly those nine.
+**Accepted 2026-12-07 (Tom, option C):** the same run also reports nine
+"unsound" notices (RUSTSEC-2026-0574 through RUSTSEC-2026-0582) against a
+single crate, `heapless` 0.8.0, which `faster-hex` 0.10.1 pins under the
+`gix = "=0.84.0"` pin in `crates/git-vista-git/Cargo.toml`. No compatible
+update exists on that pin (the patched heapless is 0.9.4). Codex (2026-12-07)
+found the heapless code path is disabled in this build because faster-hex is
+used with the `alloc` feature (`faster-hex/std` enables `alloc`; faster-hex's
+only heapless code is behind `not(feature = "alloc")`). The lockfile still
+contains heapless 0.8.0, so `cargo audit` still reports the notices. The
+proper fix is bumping gix 0.84.0 to 0.91.0 (drops heapless; MSRV 1.95; three
+API fixes in `git-vista-git`), tracked in a follow-up issue. Tom accepted
+these nine as 60-day exceptions expiring **2027-02-05**; the bump must land
+before that expiry. The matching `ignore` entries are in `.cargo/audit.toml`.
 
 The three leptos rows first expired on 2026-10-27 and were renewed on
 2026-12-07 after a re-check: `cargo tree -i` still shows leptos 0.6.15 as the
@@ -78,6 +81,15 @@ whole register is re-examined in one sitting rather than one row at a time.
 | [RUSTSEC-2026-0371](https://rustsec.org/advisories/RUSTSEC-2026-0371) | `zbus_names` 4.3.4 | Unmaintained-crate notice, not a vulnerability. Transitive dep of `keyring` 4.2.0 via its latest `zbus-secret-service-keyring-store` 1.0.1 backend; both direct crates are already at their latest published releases, and the backend has not migrated to `zbus` 6. | Tom | 2027-01-21 |
 | [RUSTSEC-2026-0370](https://rustsec.org/advisories/RUSTSEC-2026-0370) | `zvariant` 5.15.0 | Unmaintained-crate notice, not a vulnerability. Same current `keyring` → `zbus-secret-service-keyring-store` → `secret-service` → `zbus` chain as `zbus_names`; no compatible published backend update removes it. | Tom | 2027-01-21 |
 | [RUSTSEC-2026-0372](https://rustsec.org/advisories/RUSTSEC-2026-0372) | `zvariant_derive` 5.15.0 | Unmaintained-crate notice, not a vulnerability. Same current `keyring` → `zbus-secret-service-keyring-store` → `secret-service` → `zbus` chain as `zbus_names`; no compatible published backend update removes it. | Tom | 2027-01-21 |
+| [RUSTSEC-2026-0574](https://rustsec.org/advisories/RUSTSEC-2026-0574) | `heapless` 0.8.0 | Unsound notice (`FindMutView::pop` after mutating the value could use freed memory), not a vulnerability report against this tree. heapless 0.8.0 is a dependency of `faster-hex` 0.10.1, the hex codec `gix-hash` 0.25.1 and `gix-packetline` 0.21.5 use under the deliberate `gix = "=0.84.0"` pin in `crates/git-vista-git/Cargo.toml` (0.85 did not resolve; see the comment there). No compatible update exists on the 0.84 pin: `cargo update -p faster-hex -p heapless --dry-run` locks 0 packages, and the patched heapless is 0.9.4, a different semver major that faster-hex 0.10 does not accept. git-vista names neither crate. Codex (read-only review, 2026-12-07) found the heapless code path is disabled in this build: both Gitoxide consumers enable `faster-hex/std`, which enables `alloc`, and faster-hex's only heapless code is behind `not(feature = "alloc")`. The lockfile still contains heapless 0.8.0, so `cargo audit` still reports the notices. The proper fix is bumping gix 0.84.0 → 0.91.0, the first published gix that drops heapless (MSRV 1.95; three API fixes in `git-vista-git`: history.rs:150, stash.rs:88, tags.rs:235), tracked in a follow-up issue — see docs/adr-drafts/ci-green-options.md §4. Tom decided 2026-12-07 to accept these nine until 2027-02-05 and land the bump before that expiry. Nine advisories against one crate version, so nine rows: the register is one row per ID by construction. | Tom | 2027-02-05 |
+| [RUSTSEC-2026-0575](https://rustsec.org/advisories/RUSTSEC-2026-0575) | `heapless` 0.8.0 | Unsound notice (`Spsc::peek` used `Relaxed` ordering where `Acquire` was required). Same crate, same chain, same reasoning and same resolution path as RUSTSEC-2026-0574 above. | Tom | 2027-02-05 |
+| [RUSTSEC-2026-0576](https://rustsec.org/advisories/RUSTSEC-2026-0576) | `heapless` 0.8.0 | Unsound notice (`IndexMap::truncate` could leave an inconsistent state). Same crate, same chain, same reasoning and same resolution path as RUSTSEC-2026-0574 above. | Tom | 2027-02-05 |
+| [RUSTSEC-2026-0577](https://rustsec.org/advisories/RUSTSEC-2026-0577) | `heapless` 0.8.0 | Unsound notice (a panicking `Drop` implementation could lead to UB). Same crate, same chain, same reasoning and same resolution path as RUSTSEC-2026-0574 above. | Tom | 2027-02-05 |
+| [RUSTSEC-2026-0578](https://rustsec.org/advisories/RUSTSEC-2026-0578) | `heapless` 0.8.0 | Unsound notice (`SortedLinkedList::zeroize` could leave an inconsistent state). Same crate, same chain, same reasoning and same resolution path as RUSTSEC-2026-0574 above. | Tom | 2027-02-05 |
+| [RUSTSEC-2026-0579](https://rustsec.org/advisories/RUSTSEC-2026-0579) | `heapless` 0.8.0 | Unsound notice (`Deque`'s `TryFrom` was wrong when the deque ended up full). Same crate, same chain, same reasoning and same resolution path as RUSTSEC-2026-0574 above. | Tom | 2027-02-05 |
+| [RUSTSEC-2026-0580](https://rustsec.org/advisories/RUSTSEC-2026-0580) | `heapless` 0.8.0 | Unsound notice (the treiber-stack implementation had a race condition). Same crate, same chain, same reasoning and same resolution path as RUSTSEC-2026-0574 above. | Tom | 2027-02-05 |
+| [RUSTSEC-2026-0581](https://rustsec.org/advisories/RUSTSEC-2026-0581) | `heapless` 0.8.0 | Unsound notice (`Deque::make_contiguous` could break invariants). Same crate, same chain, same reasoning and same resolution path as RUSTSEC-2026-0574 above. | Tom | 2027-02-05 |
+| [RUSTSEC-2026-0582](https://rustsec.org/advisories/RUSTSEC-2026-0582) | `heapless` 0.8.0 | Unsound notice (`IndexMap::insert` on maps of `u16::MAX` elements could break an invariant). Same crate, same chain, same reasoning and same resolution path as RUSTSEC-2026-0574 above. | Tom | 2027-02-05 |
 
 Each expiry is a re-look date, not a promise the crates will have moved by
 then — it exists so the build re-raises the question
