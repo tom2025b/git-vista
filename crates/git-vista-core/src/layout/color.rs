@@ -153,11 +153,11 @@ pub(super) fn assign_branch_colors(
     }
     // Synthetic fallback: any commit still unowned, top-to-bottom, starts a line
     // keyed by its own short hash so the slot is stable.
-    for row in 0..graph.rows.len() {
+    for (row, graph_row) in graph.rows.iter().enumerate() {
         if color_of.contains_key(&row) {
             continue;
         }
-        let key = format!("~{}", graph.rows[row].commit.id.short());
+        let key = format!("~{}", graph_row.commit.id.short());
         claim(Some(row), &key, &mut color_of);
     }
 
