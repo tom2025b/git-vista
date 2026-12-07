@@ -15,6 +15,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use super::sibling;
+
+/// The helper's name as a Cargo binary target; `sibling::locate` appends the
+/// platform suffix.
+const REAPER_BIN: &str = "gv-sandbox-reaper";
+
 static RESOLVED: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// The absolute path of the `gv-sandbox-reaper` binary beside the running
@@ -29,38 +35,33 @@ pub(crate) fn reaper_path() -> Option<&'static Path> {
 }
 
 fn resolve() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let mut dir = exe.parent()?.to_path_buf();
-    // Under `cargo test` the running binary is `target/<profile>/deps/<name>-<hash>`,
-    // so the sibling lookup must step *out* of `deps` first — the same
-    // `shim_path` measurement applies here, unchanged.
-    if dir.file_name().is_some_and(|n| n == "deps") {
-        if let Some(parent) = dir.parent() {
-            dir = parent.to_path_buf();
-        }
-    }
-    let candidate = dir.join("gv-sandbox-reaper");
-    candidate.is_file().then_some(candidate)
+    // Same rule as `shim::resolve`, same reason: beside the running executable,
+    // plus — in a test build only — `sibling`'s bounded walk out of whatever
+    // build-dir layout the running Cargo put the test binary in.
+    sibling::locate(REAPER_BIN).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The `deps` step-out is load-bearing here for the same reason it is in
-    /// `shim::shim_path`: every unit test in this crate runs under exactly this
-    /// layout.
+    /// End to end, under the real layout this test binary runs in: the reaper
+    /// resolves. `sibling::tests` proves each layout against the pure search;
+    /// this asks whether the composition found the file. A `None` here is what
+    /// `wrap_with_reaper` would silently turn into "no reaper on this host".
     #[test]
-    fn a_deps_parent_is_stepped_out_of() {
-        let exe = Path::new("/w/target/debug/deps/git_vista_server-abc123");
-        let mut dir = exe.parent().unwrap().to_path_buf();
-        if dir.file_name().is_some_and(|n| n == "deps") {
-            dir = dir.parent().unwrap().to_path_buf();
-        }
+    fn the_reaper_resolves_from_this_test_binary() {
+        let reaper = reaper_path().unwrap_or_else(|| {
+            panic!(
+                "gv-sandbox-reaper must resolve under `cargo test` — see \
+                 tests/forces_reaper_build.rs for the build side and \
+                 sandbox::sibling for the lookup side"
+            )
+        });
+        assert!(reaper.is_file(), "{}", reaper.display());
         assert_eq!(
-            dir.join("gv-sandbox-reaper"),
-            Path::new("/w/target/debug/gv-sandbox-reaper"),
-            "without the step-out this resolves into deps/, where no binary is placed"
+            reaper.file_name().and_then(|n| n.to_str()),
+            Some(format!("{REAPER_BIN}{}", std::env::consts::EXE_SUFFIX).as_str())
         );
     }
 
