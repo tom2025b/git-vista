@@ -351,8 +351,20 @@ jobs:
           # `git status`, and requiring them would make provisioning fail for a
           # reason having nothing to do with what is being tested. NO_CURL and
           # NO_EXPAT drop the HTTP transport, which the battery never uses.
+          #
+          # CFLAGS: git 2.32 (2021) predates C23, and the GCC that ubuntu-latest
+          # (26.04) ships defaults to -std=gnu23, under which `thread_local` is
+          # a keyword. builtin/index-pack.c:89 declares a static variable of
+          # that name, so the floor stopped compiling on the first scheduled run
+          # after the image moved ("expected '{' before 'thread_local'"). The
+          # value is git's own default (`CFLAGS = -g -O2 -Wall` in its Makefile)
+          # plus the language standard the source was written against. This
+          # changes how the reviewed source is COMPILED, not which source is
+          # built: the pin check above still gates the tree, and the floor
+          # version is still read from docs/SUPPORTED_VERSIONS.md alone.
           make -C "$src/git" -j"$(nproc)" \
             prefix="$HOME/.cache/gv-git-floor" \
+            CFLAGS='-g -O2 -Wall -std=gnu17' \
             NO_GETTEXT=1 NO_TCLTK=1 NO_CURL=1 NO_EXPAT=1 NO_PERL=1 NO_PYTHON=1 \
             install
           "$HOME/.cache/gv-git-floor/bin/git" --version

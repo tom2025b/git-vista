@@ -58,6 +58,11 @@ pub(crate) mod repo_paths;
 /// file for the same reason as `bwrap` — `sandbox_argv` stays a total function
 /// of its `Policy`.
 pub(crate) mod shim;
+/// The one rule `shim` and `reaper` share for finding a helper that is built
+/// alongside the server: beside the running executable in production, plus a
+/// bounded walk out of Cargo's (unstable, 1.100-changed) build-dir layout in
+/// test builds only. See its module doc for the two measured layouts.
+pub(crate) mod sibling;
 /// Task 5: the two spawn wrappers. The single chokepoint where the pure argv
 /// becomes a real git process. Task 6 migrates the server's spawn sites here.
 /// #728 adds the reaper wrap here, not in `sandbox_argv`, so INV-16's reviewed
@@ -182,12 +187,13 @@ pub(crate) const BWRAP_CANDIDATES: &[&str] =
 /// shim does not sit beside the server binary.
 ///
 /// Task 5's `shim_path()` must consult this **first**, and its fallback must
-/// walk *out* of a `deps/` parent when one is present: under `cargo test` the
-/// test binary lives at `target/<profile>/deps/<name>-<hash>`, so a naive
-/// `current_exe().parent().join("gv-sandbox")` resolves to
-/// `target/<profile>/deps/gv-sandbox`, which does not exist. Every test that
-/// reaches the shim through production policy construction rather than through
-/// `shim_cli` depends on that detail.
+/// not assume where Cargo puts a test binary: under `cargo test` the running
+/// executable sits *below* the directory the helpers are uplifted into, by a
+/// depth that changed in Cargo 1.100 (`deps/` before, `build/<pkg>/<hash>/out/`
+/// after), so a naive `current_exe().parent().join("gv-sandbox")` resolves to
+/// a file that does not exist. `sibling::locate` is the one implementation of
+/// the rule; every test that reaches the shim through production policy
+/// construction rather than through `shim_cli` depends on it.
 pub(crate) const SHIM_BIN_ENV: &str = "GIT_VISTA_SANDBOX_BIN";
 
 /// C5: the declared minimum Landlock ABI. Six, because ABI 6 is the first

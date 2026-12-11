@@ -863,10 +863,7 @@ fn names_a_local_branch(event: &FeedEvent, branches: &HashMap<String, String>) -
     let Some(name) = event.ref_name.as_deref() else {
         return false;
     };
-    if branches.contains_key(name) {
-        return true;
-    }
-    false
+    branches.contains_key(name)
 }
 
 /// True for the foldable-kind events that must never be folded into a count:

@@ -8,7 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use super::repo_paths::RepoPathsError;
+use super::sibling::{self, NotBeside};
 use super::SHIM_BIN_ENV;
+
+/// The helper's name as a Cargo binary target; `sibling::locate` appends the
+/// platform suffix.
+const SHIM_BIN: &str = "gv-sandbox";
 
 /// Why a shim path could not be produced. A named error rather than a panic:
 /// policy construction runs per operation, on the interactive read path, and a
@@ -20,8 +25,11 @@ pub(crate) enum ShimError {
     /// included because the whole point of the override is that an operator
     /// set it deliberately and needs to know why it was rejected.
     BadOverride { value: PathBuf, why: &'static str },
-    /// Nothing was found beside the running executable.
-    NotFound { looked_in: PathBuf },
+    /// Nothing was found in any directory `sibling::locate` probed — the
+    /// running executable's own, and (test builds only) a bounded walk of its
+    /// ancestors. Listed in probe order so the message says exactly what was
+    /// tried.
+    NotFound { looked_in: Vec<PathBuf> },
     /// `current_exe()` itself failed, so there is nothing to look beside.
     NoCurrentExe,
     /// `$HOME` is unset, so a policy cannot say which tree to grant or which
@@ -72,9 +80,12 @@ impl std::fmt::Display for ShimError {
             Self::NotFound { looked_in } => write!(
                 f,
                 "no `gv-sandbox` beside the server binary (looked in {}). Under \
-                 `cargo test` this usually means no integration test exists to \
-                 pull the binary into the build plan — see `tests/`.",
-                looked_in.display()
+                 `cargo test` this means either the shim was not built — \
+                 `tests/forces_shim_build.rs` exists to make that failure \
+                 legible — or Cargo placed this test binary somewhere \
+                 `sandbox::sibling`'s bounded walk cannot reach the uplifted \
+                 helpers from; the directories listed are every one it tried.",
+                sibling::describe_looked_in(looked_in)
             ),
             Self::NoCurrentExe => write!(f, "current_exe() failed"),
             Self::NoHome => write!(f, "$HOME is unset; cannot build a sandbox policy"),
@@ -135,25 +146,17 @@ fn resolve() -> Result<PathBuf, ShimError> {
         return Ok(p);
     }
 
-    let exe = std::env::current_exe().map_err(|_| ShimError::NoCurrentExe)?;
-    let mut dir = exe.parent().ok_or(ShimError::NoCurrentExe)?.to_path_buf();
-    // Under `cargo test` the running binary is `target/<profile>/deps/<name>-<hash>`,
-    // so the sibling lookup must step *out* of `deps` first. Measured: without
-    // this the path resolves to `target/<profile>/deps/gv-sandbox`, which does
-    // not exist, in every test configuration.
-    if dir.file_name().is_some_and(|n| n == "deps") {
-        if let Some(parent) = dir.parent() {
-            dir = parent.to_path_buf();
-        }
-    }
-    let candidate = dir.join("gv-sandbox");
-    // Existence is checked here so a missing shim is a named policy failure at
-    // construction time, rather than an ENOENT surfacing from deep inside an
-    // unrelated git operation.
-    if candidate.is_file() {
-        Ok(candidate)
-    } else {
-        Err(ShimError::NotFound { looked_in: dir })
+    // Beside the running executable — and, in a test build only, a bounded
+    // walk up from it, because Cargo's build-dir layout (where the test binary
+    // lives) is not a stable interface and moved under this resolver in 1.100.
+    // `sibling`'s module doc carries the measurements. Existence is checked
+    // there so a missing shim is a named policy failure at construction time,
+    // rather than an ENOENT surfacing from deep inside an unrelated git
+    // operation.
+    match sibling::locate(SHIM_BIN) {
+        Ok(p) => Ok(p),
+        Err(NotBeside::NoCurrentExe) => Err(ShimError::NoCurrentExe),
+        Err(NotBeside::NotFound { looked_in }) => Err(ShimError::NotFound { looked_in }),
     }
 }
 
@@ -161,31 +164,46 @@ fn resolve() -> Result<PathBuf, ShimError> {
 mod tests {
     use super::*;
 
-    /// The `deps` step-out is load-bearing, not decorative: this is the exact
-    /// layout every unit test in this crate runs under.
+    /// The end-to-end claim, against the real test binary and the real
+    /// filesystem, under whatever layout the Cargo running this test uses: the
+    /// shim resolves. This is the test that went red 122 times over on the
+    /// first CI run under cargo 1.100 — except that no test asserted it
+    /// directly; every failure surfaced three modules away as a policy
+    /// construction error. Now it has a name.
+    ///
+    /// The layout-by-layout proofs live in `sibling::tests`, against the pure
+    /// `search`; this one only asks whether the composition found the file.
     #[test]
-    fn a_deps_parent_is_stepped_out_of() {
-        let exe = Path::new("/w/target/debug/deps/git_vista_server-abc123");
-        let mut dir = exe.parent().unwrap().to_path_buf();
-        if dir.file_name().is_some_and(|n| n == "deps") {
-            dir = dir.parent().unwrap().to_path_buf();
-        }
+    fn the_shim_resolves_from_this_test_binary() {
+        let shim = shim_path().unwrap_or_else(|e| {
+            panic!("the shim must resolve under `cargo test`, or every sandbox test fails downstream: {e}")
+        });
+        assert!(shim.is_absolute(), "{}", shim.display());
+        assert!(shim.is_file(), "{}", shim.display());
         assert_eq!(
-            dir.join("gv-sandbox"),
-            Path::new("/w/target/debug/gv-sandbox"),
-            "without the step-out this resolves into deps/, where no binary is placed"
+            shim.file_name().and_then(|n| n.to_str()),
+            Some(format!("{SHIM_BIN}{}", std::env::consts::EXE_SUFFIX).as_str())
         );
     }
 
-    /// A directly-run binary has no `deps` component and must be left alone.
+    /// A missing shim reports every directory that was probed, by name. The
+    /// CI log this module was fixed from was diagnosable only because the old
+    /// error printed its one directory; the new one must not say less.
     #[test]
-    fn a_non_deps_parent_is_left_alone() {
-        let exe = Path::new("/opt/gv/git-vista-server");
-        let mut dir = exe.parent().unwrap().to_path_buf();
-        if dir.file_name().is_some_and(|n| n == "deps") {
-            dir = dir.parent().unwrap().to_path_buf();
-        }
-        assert_eq!(dir.join("gv-sandbox"), Path::new("/opt/gv/gv-sandbox"));
+    fn a_not_found_error_names_every_probed_directory() {
+        let err = ShimError::NotFound {
+            looked_in: vec![
+                PathBuf::from("/w/target/debug/build/git-vista-server/0123/out"),
+                PathBuf::from("/w/target/debug/build/git-vista-server/0123"),
+            ],
+        };
+        let text = err.to_string();
+        assert!(
+            text.contains("0123/out") || text.contains("0123\\out"),
+            "{text}"
+        );
+        assert!(text.contains("beside the server binary"), "{text}");
+        assert!(text.contains("forces_shim_build"), "{text}");
     }
 
     /// The regression guard for the override hole. A relative override would be
@@ -213,8 +231,11 @@ mod tests {
     /// surfacing from the middle of an unrelated git operation.
     #[test]
     fn an_absolute_but_missing_override_is_rejected() {
-        let p = PathBuf::from("/nonexistent/gv-sandbox");
-        assert!(p.is_absolute());
+        // Rooted under the platform temp dir rather than a literal `/…`, which
+        // is not an absolute path on Windows and made this fixture fail there
+        // for a reason unrelated to the claim.
+        let p = std::env::temp_dir().join("nonexistent-gv-sandbox-override");
+        assert!(p.is_absolute(), "{}", p.display());
         assert!(!p.is_file(), "fixture must actually be missing");
     }
 

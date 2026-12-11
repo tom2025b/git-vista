@@ -5412,6 +5412,10 @@ fn the_wrapper_hands_the_layout_the_window_it_documents() {
 ///    loop run out, so the gate still answers correctly but always spends its
 ///    whole budget. The first assertion stays green; the timing assertion goes
 ///    red at ~7 ms against a bound of 4.
+// `lease_if_free` and `LEASE_ATTEMPTS` are `#[cfg(unix)]` in preview.rs (#892),
+// so the two tests that name them must be too, or the test binary does not
+// compile on Windows at all.
+#[cfg(unix)]
 #[test]
 fn a_free_lease_is_taken_on_the_first_ask() {
     let dir = TempDir::new().expect("tempdir");
@@ -5465,6 +5469,7 @@ fn a_free_lease_is_taken_on_the_first_ask() {
 /// 2. **Weakens it** — the refusal arm returns `true` instead of continuing,
 ///    so a held lease reads as free. The elapsed assertion is unreachable and
 ///    the first goes red — a live preview's store handed to `remove_dir_all`.
+#[cfg(unix)]
 #[test]
 fn a_held_lease_is_refused_only_after_every_ask() {
     let dir = TempDir::new().expect("tempdir");

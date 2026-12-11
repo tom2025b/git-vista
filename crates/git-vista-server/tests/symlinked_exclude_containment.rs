@@ -18,10 +18,12 @@
 //! the exact one `sandbox::spawn` launches in production — against a real
 //! symlinked directory on disk, and reading the outcome off its exit code and
 //! stdout. `tests/forces_shim_build.rs` explains why an integration test is
-//! what pulls `gv-sandbox` into the build plan at all, and why this file
-//! resolves it beside its own `current_exe()` rather than via
-//! `CARGO_BIN_EXE_gv-sandbox` — matching that file's convention rather than
-//! introducing a second way to find the same binary.
+//! what pulls `gv-sandbox` into the build plan at all, and why an integration
+//! test resolves it via `CARGO_BIN_EXE_gv-sandbox` — Cargo's documented,
+//! layout-independent answer — rather than beside its own `current_exe()`,
+//! which stopped working when Cargo 1.100 moved test binaries. This file
+//! follows that convention rather than keeping a second way to find the same
+//! binary.
 //!
 //! # The bug this catches
 //!
@@ -119,15 +121,10 @@ use std::path::PathBuf;
 use std::process::Command;
 
 /// Where the shim landed, resolved the same way `tests/forces_shim_build.rs`
-/// does: beside this integration test's own binary, stripping the `deps`
-/// component `cargo test` inserts.
+/// does: the uplifted path Cargo publishes to integration tests, which does
+/// not depend on where this test binary itself was placed.
 fn shim_path() -> PathBuf {
-    let exe = std::env::current_exe().expect("current_exe");
-    let mut dir = exe.parent().expect("exe parent").to_path_buf();
-    if dir.file_name().is_some_and(|n| n == "deps") {
-        dir = dir.parent().expect("deps parent").to_path_buf();
-    }
-    let shim = dir.join("gv-sandbox");
+    let shim = PathBuf::from(env!("CARGO_BIN_EXE_gv-sandbox"));
     assert!(
         shim.is_file(),
         "gv-sandbox not found at {} — see tests/forces_shim_build.rs",

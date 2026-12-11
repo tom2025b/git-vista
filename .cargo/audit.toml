@@ -18,4 +18,16 @@ ignore = [
     "RUSTSEC-2026-0371", # zbus_names — see docs/DEPENDENCY_EXCEPTIONS.md
     "RUSTSEC-2026-0370", # zvariant — see docs/DEPENDENCY_EXCEPTIONS.md
     "RUSTSEC-2026-0372", # zvariant_derive — see docs/DEPENDENCY_EXCEPTIONS.md
+    # heapless 0.8.0 — nine `unsound` notices against one crate, pinned by
+    # faster-hex 0.10.1 under the `gix = "=0.84.0"` pin. One register row each;
+    # see docs/DEPENDENCY_EXCEPTIONS.md.
+    "RUSTSEC-2026-0574", # heapless — see docs/DEPENDENCY_EXCEPTIONS.md
+    "RUSTSEC-2026-0575", # heapless — see docs/DEPENDENCY_EXCEPTIONS.md
+    "RUSTSEC-2026-0576", # heapless — see docs/DEPENDENCY_EXCEPTIONS.md
+    "RUSTSEC-2026-0577", # heapless — see docs/DEPENDENCY_EXCEPTIONS.md
+    "RUSTSEC-2026-0578", # heapless — see docs/DEPENDENCY_EXCEPTIONS.md
+    "RUSTSEC-2026-0579", # heapless — see docs/DEPENDENCY_EXCEPTIONS.md
+    "RUSTSEC-2026-0580", # heapless — see docs/DEPENDENCY_EXCEPTIONS.md
+    "RUSTSEC-2026-0581", # heapless — see docs/DEPENDENCY_EXCEPTIONS.md
+    "RUSTSEC-2026-0582", # heapless — see docs/DEPENDENCY_EXCEPTIONS.md
 ]
