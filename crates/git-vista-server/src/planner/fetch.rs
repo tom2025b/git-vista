@@ -30,8 +30,8 @@
 //!
 //! # What is deliberately not here
 //!
-//! No `--prune`, no `--tags`, no refspec, no depth. `FetchRemote` carries a
-//! remote and nothing else (#227), and a flag with nowhere to land in the
+//! The standalone fetch fixes the refspec to remote-tracking branches.
+//! `FetchRemote` carries a remote and nothing else (#227), and a flag with nowhere to land in the
 //! typed operation would be a flag the plan's reviewer never sees and the
 //! plan's hash never binds.
 
@@ -238,6 +238,7 @@ pub(super) async fn run_fetch(
     need: NetworkNeed,
     remote: &RemoteName,
     endpoint: &str,
+    fetch_argv: Vec<String>,
 ) -> FetchStep {
     debug_assert_eq!(
         need,
@@ -276,7 +277,6 @@ pub(super) async fn run_fetch(
     // build that overflows a 2 MiB test thread's stack. One allocation, on an
     // operation that is about to open a socket and receive a pack, is not a
     // cost worth measuring; the crash it prevents is.
-    let fetch_argv = plan_export::fetch_argv(remote);
     let fetch_args: Vec<&str> = fetch_argv.iter().map(String::as_str).collect();
     let run = Box::pin(crate::git_cmd::git_streamed_for(
         repo,
@@ -350,7 +350,15 @@ pub(super) async fn exec_fetch(
     need: NetworkNeed,
     remote: &RemoteName,
 ) -> (StatusCode, String) {
-    match run_fetch(repo, need, remote, ENDPOINT).await {
+    match run_fetch(
+        repo,
+        need,
+        remote,
+        ENDPOINT,
+        plan_export::fetch_argv(remote),
+    )
+    .await
+    {
         FetchStep::CouldNotRun { why } => couldnt_run(ENDPOINT, RunFailure::Spawn, &why),
         FetchStep::Unobservable { why } => couldnt_run(
             ENDPOINT,

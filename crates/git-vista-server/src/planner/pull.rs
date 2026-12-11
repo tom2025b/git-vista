@@ -265,7 +265,15 @@ pub(super) async fn exec_pull(
     );
 
     // --- half one: the fetch ------------------------------------------------
-    let updated = match super::fetch::run_fetch(repo, need, remote, ENDPOINT).await {
+    let updated = match super::fetch::run_fetch(
+        repo,
+        need,
+        remote,
+        ENDPOINT,
+        git_vista_protocol::plan_export::pull_fetch_argv(remote),
+    )
+    .await
+    {
         FetchStep::CouldNotRun { why } => return couldnt_run(ENDPOINT, RunFailure::Spawn, &why),
         FetchStep::Unobservable { why } => {
             return couldnt_run(

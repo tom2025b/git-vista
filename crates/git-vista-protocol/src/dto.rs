@@ -615,6 +615,10 @@ pub struct ResolveConflictContentRequest {
 #[serde(deny_unknown_fields)]
 pub struct FetchRequest {
     pub remote: String,
+    /// The worktree displayed when Refresh was clicked. An older client may
+    /// omit it for an explicit Fetch from the repository menu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_worktree: Option<String>,
 }
 
 /// One remote-tracking ref that moved during a fetch (M2.20c, #229).

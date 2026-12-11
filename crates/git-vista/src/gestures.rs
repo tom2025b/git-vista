@@ -15,9 +15,7 @@ use wasm_bindgen::JsCast;
 
 use crate::camera::{Camera, ZOOM_STEP};
 use crate::features::a11y::focus::GraphFocus;
-use crate::features::graph::core::{
-    canvas_key_action, roving_row_key, CanvasKey, GraphCore, KeyMods, RowKey,
-};
+use crate::features::graph::core::{canvas_key_action, roving_row_key, CanvasKey, KeyMods, RowKey};
 use crate::features::shell::signals::Shell;
 use crate::geometry::{drag_threshold, node_cy};
 
@@ -413,7 +411,7 @@ pub fn install_resize_listener(vp_h: RwSignal<f64>) {
 pub fn install_key_listener(
     camera: RwSignal<Camera>,
     home: RwSignal<Camera>,
-    graph: RwSignal<GraphCore>,
+    refresh: Callback<()>,
     shell: Shell,
 ) {
     if let Some(win) = web_sys::window() {
@@ -482,11 +480,7 @@ pub fn install_key_listener(
                     CanvasKey::ResetView => camera.set(home.get_untracked()),
                     CanvasKey::PageDown => camera.update(|c| *c = c.panned(0.0, -page())),
                     CanvasKey::PageUp => camera.update(|c| *c = c.panned(0.0, page())),
-                    CanvasKey::Reload => {
-                        graph.update(|g| {
-                            g.force_bump();
-                        });
-                    }
+                    CanvasKey::Reload => refresh.call(()),
                 }
             });
         let _ = win.add_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref());

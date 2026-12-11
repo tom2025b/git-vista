@@ -282,8 +282,33 @@ pub fn tracking_ref(remote: &RemoteName, branch: &BranchName) -> RefName {
     )
 }
 
-/// `git fetch --progress <remote>`.
+/// Fetch only branch tips, into the remote-tracking namespace. An explicit
+/// refspec and empty refmap override arbitrary configured fetch destinations.
 pub fn fetch_argv(remote: &RemoteName) -> Vec<String> {
+    [
+        "fetch",
+        "--progress",
+        "--atomic",
+        "--no-prune",
+        "--no-prune-tags",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--no-write-fetch-head",
+        "--refmap=",
+        "--",
+        remote.as_str(),
+    ]
+    .into_iter()
+    .map(String::from)
+    .chain(std::iter::once(format!(
+        "+refs/heads/*:refs/remotes/{}/*",
+        remote.as_str()
+    )))
+    .collect()
+}
+
+/// Pull keeps the repository's configured fetch behavior before integration.
+pub fn pull_fetch_argv(remote: &RemoteName) -> Vec<String> {
     vec![
         "fetch".to_string(),
         "--progress".to_string(),
@@ -864,7 +889,7 @@ pub fn export_operation(operation: &GitOperation) -> Export {
             };
             Export::Commands(vec![
                 Step::new(
-                    fetch_argv(remote),
+                    pull_fetch_argv(remote),
                     format!("Download new commits from ‘{remote}’ — nothing moves yet."),
                 ),
                 second,

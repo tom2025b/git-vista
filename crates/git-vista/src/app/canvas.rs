@@ -86,6 +86,7 @@ pub(super) fn graph_canvas(
     features: Features,
     history_ui: HistoryUiSignals,
     settings: Settings,
+    refresh: Callback<()>,
 ) -> impl IntoView {
     let HistorySeed {
         epoch,
@@ -302,7 +303,7 @@ pub(super) fn graph_canvas(
     // `home` goes in as the signal, not its current value: an accepted page can
     // move the home camera down (a taller stub cascade), and the `0` key must
     // land on wherever it is *now* — same rule as the Reset-view button.
-    gestures::install_key_listener(camera, home, graph, shell);
+    gestures::install_key_listener(camera, home, refresh, shell);
     let visible = create_memo(move |_| {
         visible_row_range(camera.get(), vp_h.get(), row_count.get(), OVERSCAN_ROWS)
     });
@@ -805,7 +806,7 @@ pub(super) fn graph_canvas(
             // version is that it exists precisely to supply the field a
             // `PendingOp::Pull` cannot be built without.
             {dialogs::pull_picker_view(features)}
-            {activity::activity_panel_view(features, settings, read_only)}
+            {activity::activity_panel_view(features, settings, read_only, refresh)}
             </Show>
             {dialogs::error_modal_view(features)}
             {detail::detail_panel_view(features, settings, detail, ctx)}

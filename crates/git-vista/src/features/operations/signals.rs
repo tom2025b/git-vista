@@ -240,6 +240,31 @@ impl Operations {
     /// code made — identical behaviour to before this existed, minus the live
     /// half. Nothing in the write path depends on the lookup succeeding.
     pub fn dispatch(&self, kind: OperationKind) {
+        self.dispatch_matching(kind, None);
+    }
+
+    /// Refresh uses the same progress, cancellation, and graph invalidation as
+    /// Fetch, with the displayed worktree as a server-side precondition.
+    pub fn fetch_for_refresh(&self, worktree: String) {
+        if self.core.with_untracked(|core| {
+            core.in_flight().any(|op| {
+                matches!(
+                    op.kind,
+                    OperationKind::Fetch { .. } | OperationKind::Pull { .. }
+                )
+            })
+        }) {
+            return;
+        }
+        self.dispatch_matching(
+            OperationKind::Fetch {
+                remote: "origin".to_string(),
+            },
+            Some(worktree),
+        );
+    }
+
+    fn dispatch_matching(&self, kind: OperationKind, expected_worktree: Option<String>) {
         let key = api::new_idempotency_key();
         let core = self.core;
         let graph = self.graph;
@@ -264,7 +289,7 @@ impl Operations {
         let write_binding = Rc::clone(&binding);
         let write_key = key.clone();
         spawn_local(async move {
-            match send(&sent, write_key.clone()).await {
+            match send(&sent, write_key.clone(), expected_worktree).await {
                 // Either a refusal that never left the client (Visualize mode, a body
                 // that would not serialize) or a transport failure after both of
                 // `send_write_with_key`'s attempts.
@@ -566,7 +591,11 @@ fn report_error(sink: StoredValue<Option<ErrorSink>>, title: &'static str, body:
 
 /// One arm per `api.rs` write function — the mapping that made moving `PendingOp` here a
 /// rename rather than a redesign.
-async fn send(kind: &OperationKind, key: IdempotencyKey) -> Result<WriteReceipt, String> {
+async fn send(
+    kind: &OperationKind,
+    key: IdempotencyKey,
+    expected_worktree: Option<String>,
+) -> Result<WriteReceipt, String> {
     match kind {
         // The four kinds that share one function and are separated by their
         // path alone. One arm, and the path comes from `core::write_route` —
@@ -605,7 +634,7 @@ async fn send(kind: &OperationKind, key: IdempotencyKey) -> Result<WriteReceipt,
             api::push_request(branch, *set_upstream, force, key).await
         }
         OperationKind::Rebase { .. } => api::rebase_request(key).await,
-        OperationKind::Fetch { remote } => api::fetch_request(remote, key).await,
+        OperationKind::Fetch { remote } => api::fetch_request(remote, expected_worktree, key).await,
         OperationKind::Pull {
             remote,
             branch,

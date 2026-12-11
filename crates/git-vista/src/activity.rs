@@ -54,6 +54,7 @@ pub fn activity_panel_view(
     features: Features,
     settings: Settings,
     read_only: bool,
+    refresh: Callback<()>,
 ) -> impl IntoView {
     let Features {
         graph,
@@ -414,10 +415,8 @@ pub fn activity_panel_view(
                         <span class="act-head-buttons">
                             <button
                                 class="act-refresh"
-                                title="Re-read the repository and this feed"
-                                on:click=move |_| graph.update(|g| {
-                                    g.force_bump();
-                                })
+                                title="Refresh activity and fetch remote branches when available"
+                                on:click=move |_| refresh.call(())
                             >
                                 "Refresh"
                             </button>
