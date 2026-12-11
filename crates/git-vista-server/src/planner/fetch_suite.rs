@@ -259,7 +259,7 @@ async fn fetch_updates_only_tracking_refs_even_with_a_local_fetch_destination() 
     let (status, body) = run_tracked(&repo, record, fetch_op()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let success: FetchSuccess = serde_json::from_str(&body).unwrap();
-    assert_eq!(success.updated.len(), 1);
+    assert_eq!(success.updated_refs.len(), 1);
     assert_eq!(
         query(&["rev-parse", "refs/remotes/origin/main"]),
         query(&["--git-dir=upstream.git", "rev-parse", "refs/heads/main"]),
