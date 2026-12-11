@@ -223,12 +223,6 @@ pub fn App() -> impl IntoView {
     // reproducing the old unconditional behaviour for those paths.
     let graph = create_rw_signal(GraphCore::default());
     crate::features::graph::signals::install_view_guard(graph);
-    let refresh = move |_| {
-        graph.update(|g| {
-            g.force_bump();
-        });
-    };
-
     // The write registry (M1.11, #64). Deliberately created HERE and not inside
     // `graph_canvas`: an epoch bump rebuilds the canvas and every overlay in it, so an
     // operation living down there would be destroyed by the very re-read its own
@@ -402,6 +396,30 @@ pub fn App() -> impl IntoView {
         seed.map(|(_, result)| result.as_ref().ok().map(|s| s.frame.clone()))
             .flatten()
     };
+    let refresh = Callback::new(move |()| {
+        let worktree = frame()
+            .filter(|frame| {
+                !frame.read_only
+                    && (frame.remote_web_url.is_some()
+                        || frame.repo_url.is_some()
+                        || frame.refs.iter().any(|r| {
+                            r.name.starts_with("origin/")
+                                && matches!(r.kind, git_vista_core::model::RefKind::RemoteBranch)
+                        }))
+            })
+            .and_then(|frame| frame.worktree_id);
+        if crate::features::shell::signals::online_signal().get_untracked()
+            && !session_state::is_lan()
+            && !graph.with_untracked(|graph| graph.view().is_historical())
+        {
+            if let Some(worktree) = worktree {
+                operations.fetch_for_refresh(worktree);
+            }
+        }
+        graph.update(|g| {
+            g.force_bump();
+        });
+    });
 
     // M1.04 (#57): establish the loopback session before the API is usable. Run
     // once on load (source `|| ()`, not keyed on `reload`, so re-reads don't
@@ -1021,8 +1039,8 @@ pub fn App() -> impl IntoView {
                 </button>
                 <button
                     class="refresh"
-                    on:click=refresh
-                    title="Re-read the repository — shows branches and commits created since the page loaded"
+                    on:click=move |_| refresh.call(())
+                    title="Refresh the graph and fetch remote branches when available"
                 >
                     "Refresh"
                 </button>
@@ -1214,7 +1232,7 @@ pub fn App() -> impl IntoView {
                                     {(!auto_retry_pending && !graph.get().view().is_historical()).then(|| view! {
                                         <button
                                             class="refresh"
-                                            on:click=refresh
+                                            on:click=move |_| graph.update(|g| { g.force_bump(); })
                                             title="Re-read the repository and try loading \
                                                    the history again"
                                         >
@@ -1298,6 +1316,7 @@ pub fn App() -> impl IntoView {
                                             features,
                                             history_ui,
                                             settings,
+                                            refresh,
                                         )}
                                     }
                                     .into_view()

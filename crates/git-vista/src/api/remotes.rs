@@ -56,11 +56,16 @@ const PULL_TIMEOUT_MS: u64 = 570_000;
 ///
 /// Bounded by [`FETCH_TIMEOUT_MS`], not [`REQUEST_TIMEOUT_MS`] — see that
 /// constant's doc comment for why a fetch needs the longer deadline.
-pub async fn fetch_request(remote: &str, key: IdempotencyKey) -> Result<WriteReceipt, String> {
+pub async fn fetch_request(
+    remote: &str,
+    expected_worktree: Option<String>,
+    key: IdempotencyKey,
+) -> Result<WriteReceipt, String> {
     refuse_if_offline()?;
     refuse_if_visualize()?;
     let json = serde_json::to_string(&FetchRequest {
         remote: remote.to_string(),
+        expected_worktree,
     })
     .map_err(|e| e.to_string())?;
     let (resp, _key) = send_write_with_key("/api/fetch", Some(json), key, FETCH_TIMEOUT_MS).await?;

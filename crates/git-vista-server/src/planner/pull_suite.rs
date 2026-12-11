@@ -274,6 +274,9 @@ fn the_planner_pipelines_future_stays_small_enough_for_an_ordinary_stack() {
                 crate::sandbox::NetworkNeed::Remote,
                 &RemoteName::new("origin").unwrap(),
                 "/api/pull",
+                git_vista_protocol::plan_export::pull_fetch_argv(
+                    &RemoteName::new("origin").unwrap(),
+                ),
             )),
         ),
     ] {

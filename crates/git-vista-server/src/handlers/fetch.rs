@@ -58,7 +58,14 @@ pub(crate) async fn fetch_remote(Json(req): Json<FetchRequest>) -> (StatusCode, 
         Ok(remote) => remote,
         Err(refused) => return refused,
     };
-    planner::plan_and_execute(GitOperation::FetchRemote { remote }).await
+    let op = GitOperation::FetchRemote { remote };
+    match req.expected_worktree {
+        Some(worktree) => match worktree.parse() {
+            Ok(worktree) => planner::plan_and_execute_matching(op, worktree).await,
+            Err(_) => refusal("The Refresh worktree identifier is invalid."),
+        },
+        None => planner::plan_and_execute(op).await,
+    }
 }
 
 /// The request-shape gate, split from the handler so it is testable without

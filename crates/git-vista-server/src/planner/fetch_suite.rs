@@ -225,6 +225,49 @@ fn live_fetch_processes(repo: &Path) -> Vec<i32> {
     out
 }
 
+#[tokio::test]
+async fn fetch_updates_only_tracking_refs_even_with_a_local_fetch_destination() {
+    let (_dir, repo) = repo_with_remote_ahead(1);
+    run(&repo, &["branch", "parked"]);
+    run(
+        &repo,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/main:refs/heads/parked",
+        ],
+    );
+    run(&repo, &["config", "fetch.prune", "true"]);
+    run(&repo, &["tag", "keep-local-tag"]);
+    run(&repo, &["config", "fetch.pruneTags", "true"]);
+    std::fs::write(repo.join("a.txt"), "local work\n").unwrap();
+    run(&repo, &["add", "a.txt"]);
+    let query = |args: &[&str]| {
+        let result = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {:?}", result.stderr);
+        result.stdout
+    };
+    let local_refs = ["for-each-ref", "refs/heads", "refs/tags"];
+    let staged = ["diff", "--cached"];
+    let head = ["symbolic-ref", "HEAD"];
+    let before = [query(&local_refs), query(&staged), query(&head)];
+    let (_handle, record) = admit_fetch("only-tracking");
+    let (status, body) = run_tracked(&repo, record, fetch_op()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let success: FetchSuccess = serde_json::from_str(&body).unwrap();
+    assert_eq!(success.updated.len(), 1);
+    assert_eq!(
+        query(&["rev-parse", "refs/remotes/origin/main"]),
+        query(&["--git-dir=upstream.git", "rev-parse", "refs/heads/main"]),
+    );
+    assert_eq!([query(&local_refs), query(&staged), query(&head)], before);
+    assert_eq!(std::fs::read(repo.join("a.txt")).unwrap(), b"local work\n");
+}
+
 /// Poll `f` until it is true or `limit` elapses; returns whether it became
 /// true. Bounded so a broken expectation fails the test in seconds rather than
 /// hanging the suite.

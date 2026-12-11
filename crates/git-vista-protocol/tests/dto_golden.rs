@@ -180,6 +180,7 @@ fn golden_set() -> DtoGoldenSet {
         // M2.20c (#229). A remote *name*, never a URL — see `FetchRequest`.
         fetch_request: FetchRequest {
             remote: "origin".to_string(),
+            expected_worktree: None,
         },
         // A ref that moved and a ref that is new on the remote, so both
         // `old_oid` shapes (`Some`/`None`) are pinned on the wire.
