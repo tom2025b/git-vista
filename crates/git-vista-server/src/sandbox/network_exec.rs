@@ -57,6 +57,9 @@
 //! `ssh` command. HTTPS authentication now needs a credential supplied by
 //! Git-Vista's own [`network_command_with_credential`] helper; tokenless
 //! fetch/push and clone no longer fall back to an operator credential helper.
+//! #899: Fetch (and Pull's fetch step) receive the saved credential through
+//! [`credentialed_fetch_command`], URL-scoped to HTTPS `github.com`; push does
+//! not.
 //!
 //! #779 closes native Git proxies and unapproved installed remote helpers with
 //! fixed `GIT_ALLOW_PROTOCOL=http:https:ssh:git:file` and `GIT_PROXY_COMMAND=`
@@ -132,7 +135,16 @@ use std::process::Output;
 
 use super::{lfs, spawn, Policy};
 
-const REDACTED_CREDENTIAL: &[u8] = b"[REDACTED CREDENTIAL]";
+/// What an exact credential match is replaced with.
+///
+/// #899 review R2: it must contain **no URL delimiter** — no ASCII
+/// whitespace, `/`, `?`, `#` or `@`. Exact replacement runs before the URL
+/// pass, and the URL pass ends an authority at whitespace and finds userinfo
+/// by the last `@`; a marker with a space (the earlier `[REDACTED CREDENTIAL]`)
+/// ended the authority inside the marker and left `user:` userinfo and the
+/// whole query of a credential-bearing URL in place.
+/// `the_redaction_marker_contains_no_url_delimiter` pins this.
+const REDACTED_CREDENTIAL: &[u8] = b"[REDACTED-CREDENTIAL]";
 
 /// Prepended to every Network-tier spawn's args, ahead of the subcommand.
 /// Every value is server-authored and outranks repository config.
@@ -172,11 +184,12 @@ const FORCED_NETWORK_ARGS: &[&str] = &[
 /// subcommand, while every `-c` above must precede it.
 fn compose_network_args<'a>(
     args: &'a [&'a str],
-    credential_helper: Option<&'a str>,
+    extra_config: &'a [String],
+    extra_options: &'a [&'a str],
 ) -> Vec<&'a str> {
     let mut full: Vec<&str> = FORCED_NETWORK_ARGS.to_vec();
-    if let Some(helper) = credential_helper {
-        full.extend_from_slice(&["-c", helper]);
+    for config in extra_config {
+        full.extend_from_slice(&["-c", config.as_str()]);
     }
 
     let Some((subcommand, rest)) = args.split_first() else {
@@ -188,6 +201,7 @@ fn compose_network_args<'a>(
         "push" => full.push("--receive-pack=git-receive-pack"),
         _ => {}
     }
+    full.extend_from_slice(extra_options);
     full.extend_from_slice(rest);
     full
 }
@@ -211,8 +225,21 @@ pub(crate) fn network_command(
     repo: &Path,
     args: &[&str],
 ) -> spawn::SandboxedCommand {
-    let full = compose_network_args(args, None);
-    spawn::command_async(policy, repo, &full).with_network_transport_policy()
+    let full = compose_network_args(args, &[], &[]);
+    let command = spawn::command_async(policy, repo, &full).with_network_transport_policy();
+    // #899 review round 2: a `git fetch` that reaches here carries no
+    // Git-Vista credential — it was not admitted for one (SSH, local, another
+    // origin, a refused setting) or there is none. Its hooks must not find the
+    // saved token under its *source* names (`GH_TOKEN`,
+    // `GIT_VISTA_GITHUB_TOKEN`) or an inherited dedicated channel either.
+    // Scoped to `fetch`, the subcommand #899 routes: push/ls-remote/clone keep
+    // their pre-#899 environments (clone's checkout half already has its own
+    // allowlist).
+    if args.first() == Some(&"fetch") {
+        command.without_credential_sources()
+    } else {
+        command
+    }
 }
 
 /// The literal appended as `-c credential.helper=<this>` when
@@ -285,6 +312,39 @@ impl CredentialedCommand {
         Ok(redact_output_with_credential(output, self.token.as_deref()))
     }
 
+    /// Run the command through the shared streaming runner (#899): every
+    /// stderr record is redacted — URL userinfo, URL query **and** the exact
+    /// supplied credential — before `on_line` sees it, and the collected
+    /// output gets the same treatment before it is returned.
+    ///
+    /// The spawned child never leaves this method. Stdio, `kill_on_drop` and
+    /// the cancellation latch are fixed here exactly as
+    /// [`crate::git_cmd::git_streamed_for`] fixes them for a credentialless
+    /// run, and both go through the one loop
+    /// ([`crate::git_cmd::stream_spawned`]), so streaming, cancellation and
+    /// capture caps cannot drift between the two.
+    pub(crate) async fn stream<F>(
+        self,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        on_line: F,
+    ) -> std::io::Result<crate::git_cmd::StreamedRun>
+    where
+        F: FnMut(&str),
+    {
+        let redactor = Redactor {
+            remote: true,
+            token: self.token,
+        };
+        let child = self
+            .command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        crate::git_cmd::stream_spawned(child, &redactor, cancel, on_line).await
+    }
+
     #[cfg(test)]
     pub(crate) fn pinned_env_for_test<K, V>(mut self, profile: &[(K, V)]) -> Self
     where
@@ -311,8 +371,8 @@ pub(crate) fn network_command_with_credential(
     token: Option<&str>,
 ) -> CredentialedCommand {
     let command = if let Some(token) = token {
-        let helper_config = format!("credential.helper={}", credential_helper_config());
-        let full = compose_network_args(args, Some(&helper_config));
+        let helper_config = [format!("credential.helper={}", credential_helper_config())];
+        let full = compose_network_args(args, &helper_config, &[]);
         spawn::command_async(policy, repo, &full)
             .with_network_transport_policy()
             .credential_env(token)
@@ -323,6 +383,457 @@ pub(crate) fn network_command_with_credential(
         command,
         token: token.map(|value| value.as_bytes().to_vec()),
     }
+}
+
+/// The only origin a saved credential is offered to on a normal fetch (#899).
+///
+/// The token Git-Vista stores is a GitHub token (`state::token_file_path`'s
+/// `github-token`, the forge reader's fixed `github.com` origin). Clone offers
+/// it to the one URL the operator typed; a fetch's URL instead comes from the
+/// served repository's own `remote.<name>.url` (and any `insteadOf` rewrite),
+/// which that repository controls. So a fetch scopes the helper with Git's
+/// own URL-matched `credential.<url>.helper` key: Git consults it only when
+/// the **effective, post-rewrite** URL it is authenticating to is HTTPS on
+/// `github.com`. Any other host's challenge finds the helper chain empty and
+/// fails with Git's ordinary explicit authentication error.
+const GITHUB_CREDENTIAL_SCOPE: &str = "https://github.com";
+
+/// A saved credential together with the URL scope it may be offered to.
+///
+/// No `Debug`, `Display` or `Clone`: the value's only destinations are
+/// [`credentialed_fetch_command`]'s child environment and that command's
+/// redactor. The token is never part of an argv, URL, log line or error.
+pub(crate) struct ScopedCredential {
+    token: String,
+    scope: String,
+    /// The one effective fetch URL [`Self::admit`] checked, or `None` while
+    /// unadmitted. [`credentialed_fetch_command`] supplies nothing for an
+    /// unadmitted credential — fail closed by construction (#899 R3/R4).
+    admitted_url: Option<String>,
+}
+
+/// What [`ScopedCredential::admit`] decides from: facts about the remote, as
+/// Git itself resolves them, gathered by the caller with local `git config`
+/// / `git remote get-url` reads (`planner::fetch`). Pure data, so the policy
+/// is testable without a repository.
+pub(crate) struct TransportFacts {
+    /// `git remote get-url --all <remote>`: the effective fetch URLs, after
+    /// Git's own `url.<base>.insteadOf` rewriting.
+    pub(crate) remote_urls: Vec<String>,
+    /// `remote.<name>.vcs` is set (a remote helper would run instead of HTTP).
+    pub(crate) remote_vcs: bool,
+    /// `remote.<name>.proxy` is set (a per-remote proxy outside `http.*`).
+    pub(crate) remote_proxy: bool,
+    /// `git config -z --get-urlmatch http <url>`: every `http.*` key that
+    /// applies to the effective URL, with Git's own URL-specificity, include
+    /// and scope resolution already applied — lowercased key, raw value.
+    pub(crate) http_config: Vec<(String, Option<String>)>,
+    /// The process environment the fetch child would inherit, restricted to
+    /// [`CREDENTIAL_UNSAFE_ENV`].
+    pub(crate) env: Vec<(String, String)>,
+}
+
+/// `http.*` keys that may apply to an admitted remote: performance, protocol
+/// version and identification knobs that neither move the TLS trust decision
+/// nor route the request. `http.sslVerify` (true only) and
+/// `http.followRedirects` (`initial`/false only) are checked separately.
+/// **Anything else** — CA files/paths, client certs, proxies, cookie files,
+/// cURL resolve overrides, backends, extra headers, unknown future keys —
+/// withholds the credential. Fail closed: an unreviewed key is a refusal,
+/// not a pass.
+const ADMITTED_HTTP_KEYS: &[&str] = &[
+    "http.version",
+    "http.postbuffer",
+    "http.lowspeedlimit",
+    "http.lowspeedtime",
+    "http.maxrequests",
+    "http.minsessions",
+    "http.useragent",
+    "http.pinnedpubkey",
+    "http.emptyauth",
+];
+
+/// Inherited environment that would disable TLS verification or make Git
+/// trace HTTP headers (the Basic `Authorization` header is the credential in
+/// base64, which no exact-bytes redaction can see). Present ⇒ withhold.
+/// `GIT_TRACE_REDACT` is the exception that is checked by value: Git redacts
+/// traced auth headers unless it is set false.
+pub(crate) const CREDENTIAL_UNSAFE_ENV: &[&str] = &[
+    "GIT_SSL_NO_VERIFY",
+    "GIT_TRACE_CURL",
+    "GIT_CURL_VERBOSE",
+    "GIT_TRACE_REDACT",
+];
+
+/// Git's boolean spelling, fail-closed: only an explicit true (or the bare
+/// key, which Git reads as true) counts as true.
+fn git_bool_is_true(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "true" | "yes" | "on" | "1"
+        ),
+    }
+}
+
+fn git_bool_is_false(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("false" | "no" | "off" | "0" | "")
+    )
+}
+
+impl ScopedCredential {
+    /// The production scope: HTTPS on `github.com`.
+    pub(crate) fn for_github(token: String) -> Self {
+        Self {
+            token,
+            scope: GITHUB_CREDENTIAL_SCOPE.to_string(),
+            admitted_url: None,
+        }
+    }
+
+    /// Test-only: a loopback scope, because no test can serve
+    /// `https://github.com`. Production has no way to choose a scope.
+    #[cfg(test)]
+    pub(crate) fn for_test_scope(token: String, scope: &str) -> Self {
+        Self {
+            token,
+            scope: scope.to_string(),
+            admitted_url: None,
+        }
+    }
+
+    /// Test-only: mark a credential admitted for `url` without gathering
+    /// facts, for the direct-seam tests (argv shape, redaction, cancel) whose
+    /// subject is not the admission policy. Every pipeline test goes through
+    /// the real [`Self::admit`].
+    #[cfg(test)]
+    pub(crate) fn admitted_for_test(mut self, url: &str) -> Self {
+        self.admitted_url = Some(url.to_string());
+        self
+    }
+
+    /// Whether `url` is on exactly this credential's origin: same scheme,
+    /// host and effective port, and nothing in it that Git would use instead
+    /// of, or alongside, the helper (userinfo), or that cannot be placed in a
+    /// `-c http.<url>.*` key (`=`, whitespace, control bytes).
+    pub(crate) fn origin_matches(&self, url: &str) -> bool {
+        if url
+            .bytes()
+            .any(|b| b == b'=' || b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return false;
+        }
+        let (Ok(want), Ok(got)) = (reqwest::Url::parse(&self.scope), reqwest::Url::parse(url))
+        else {
+            return false;
+        };
+        got.scheme() == want.scheme()
+            && got.host_str().is_some()
+            && got.host_str() == want.host_str()
+            && got.port_or_known_default() == want.port_or_known_default()
+            && got.username().is_empty()
+            && got.password().is_none()
+            && got.query().is_none()
+            && got.fragment().is_none()
+    }
+
+    /// The fail-closed admission decision (#899 review R3/R4): supply the
+    /// credential to this fetch only when everything Git will act on is the
+    /// intended, verified-TLS origin. Every refusal names a *reason* — never
+    /// the token, a URL (which can carry userinfo) or a config value.
+    pub(crate) fn admit(mut self, facts: &TransportFacts) -> Result<Self, String> {
+        if facts.remote_vcs {
+            return Err("the remote names a remote helper (remote.<name>.vcs)".into());
+        }
+        if facts.remote_proxy {
+            return Err("the remote names its own proxy (remote.<name>.proxy)".into());
+        }
+        let [url] = facts.remote_urls.as_slice() else {
+            return Err("the remote does not have exactly one effective fetch URL".into());
+        };
+        if !self.origin_matches(url) {
+            return Err("the remote's effective URL is not on the credential's origin".into());
+        }
+        for (key, value) in &facts.http_config {
+            let value = value.as_deref();
+            match key.as_str() {
+                "http.sslverify" if git_bool_is_true(value) => {}
+                "http.sslverify" => {
+                    return Err("http.sslVerify is not true for this remote".into());
+                }
+                "http.followredirects"
+                    if value.is_some_and(|v| v.trim().eq_ignore_ascii_case("initial"))
+                        || git_bool_is_false(value) => {}
+                "http.followredirects" => {
+                    return Err("http.followRedirects follows every redirect".into());
+                }
+                k if ADMITTED_HTTP_KEYS.contains(&k) => {}
+                k => {
+                    return Err(format!(
+                        "{} applies to this remote and is not on the reviewed allowlist",
+                        k.chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
+                            .take(64)
+                            .collect::<String>()
+                    ));
+                }
+            }
+        }
+        for (name, value) in &facts.env {
+            let unsafe_value = if name == "GIT_TRACE_REDACT" {
+                git_bool_is_false(Some(value))
+            } else {
+                true
+            };
+            if unsafe_value && CREDENTIAL_UNSAFE_ENV.contains(&name.as_str()) {
+                return Err(format!("{name} is set in the server environment"));
+            }
+        }
+        self.admitted_url = Some(url.clone());
+        Ok(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scope_for_test(&self) -> &str {
+        &self.scope
+    }
+
+    /// A credential Git's own protocol cannot carry. Git's credential
+    /// protocol is line-oriented and refuses values containing a newline or
+    /// NUL; a value containing `\r` or `\n` would also be split across two of
+    /// the streaming runner's records, where per-record exact-byte redaction
+    /// could not see it whole. Such a value is never supplied.
+    fn is_transportable(&self) -> bool {
+        !self.token.is_empty()
+            && !self
+                .token
+                .bytes()
+                .any(|b| b == b'\n' || b == b'\r' || b == b'\0')
+    }
+}
+
+/// Config that isolates a credential-bearing fetch from repository-selected
+/// executables beyond the transport pins every Network spawn already has.
+///
+/// `spawn::CREDENTIAL_TOKEN_VAR`'s doc names the reason this exists: the
+/// token travels in the child's environment, so **any** descendant of `git
+/// fetch` can read it. The transport-selector pins in [`FORCED_NETWORK_ARGS`]
+/// close the named executables, but a fetch also runs repository hooks
+/// (`reference-transaction` fires on every ref update it writes). Pointing
+/// `core.hooksPath` at `/dev/null` — the same inert value #831 uses for the
+/// untrusted checkout — means no hook runs while the credential exists. It is
+/// command-line config, so it outranks repository config and is inherited by
+/// every child `git` through `GIT_CONFIG_PARAMETERS`.
+const CREDENTIALED_FETCH_CONFIG: &[&str] = &["core.hooksPath=/dev/null"];
+
+/// Fixed fetch options for a credential-bearing fetch. A recursive submodule
+/// fetch runs `git fetch` inside each submodule repository, whose own config
+/// can name an `uploadpack` or other program that the parent's explicit
+/// `--upload-pack` does not cover; it would inherit the credential
+/// environment. The command-line option outranks every `fetch.*` and
+/// `submodule.*` recursion setting. `/api/fetch` already passes it; Pull's
+/// fetch step gains it only when a credential is supplied.
+const CREDENTIALED_FETCH_OPTIONS: &[&str] = &["--no-recurse-submodules"];
+
+/// The sealed, credential-bearing `git fetch` (#899): [`network_command`]'s
+/// hardening, plus Git-Vista's helper scoped to `credential`'s URL scope, plus
+/// [`CREDENTIALED_FETCH_CONFIG`] and [`CREDENTIALED_FETCH_OPTIONS`].
+///
+/// Clears first, then supplies exactly one helper, as
+/// [`network_command_with_credential`] does: [`FORCED_NETWORK_ARGS`]' empty
+/// `credential.helper=` resets every helper read so far — global, repository
+/// and URL-scoped alike, since Git keeps one helper list per credential — and
+/// the scoped helper is appended after it.
+///
+/// Refuses anything but a `fetch`: the isolation options above are argued for
+/// a fetch's descendants, not for any other subcommand's.
+pub(crate) fn credentialed_fetch_command(
+    policy: &Policy,
+    repo: &Path,
+    args: &[&str],
+    credential: &ScopedCredential,
+) -> Result<CredentialedCommand, String> {
+    if args.first() != Some(&"fetch") {
+        return Err("a saved credential is only supplied to `git fetch`".to_string());
+    }
+    // Fail closed (#899 R3/R4): a credential nobody admitted for one checked
+    // effective URL, or one Git cannot carry, is not supplied — and the fetch
+    // is then exactly the credentialless one, hooks and recursion included.
+    let admitted = match credential.admitted_url.as_deref() {
+        Some(url) if credential.is_transportable() && credential.origin_matches(url) => url,
+        _ => {
+            return Ok(CredentialedCommand {
+                command: network_command(policy, repo, args),
+                token: None,
+            });
+        }
+    };
+    let mut config = vec![
+        format!(
+            "credential.{}.helper={}",
+            credential.scope,
+            credential_helper_config()
+        ),
+        // Admission found no `http.sslVerify=false` for this URL; pinning it
+        // at the exact admitted URL — the most specific key Git can match,
+        // read last as command-line config — keeps a config edit landing
+        // between admission and spawn from turning verification off.
+        format!("http.{admitted}.sslVerify=true"),
+    ];
+    config.extend(CREDENTIALED_FETCH_CONFIG.iter().map(|c| (*c).to_string()));
+    let full = compose_network_args(args, &config, CREDENTIALED_FETCH_OPTIONS);
+    let command = spawn::command_async(policy, repo, &full)
+        .with_network_transport_policy()
+        .credential_env(&credential.token);
+    Ok(CredentialedCommand {
+        command,
+        token: Some(credential.token.as_bytes().to_vec()),
+    })
+}
+
+/// The redaction a streamed run applies, before every live record callback
+/// and to the collected output (#899).
+///
+/// Constructed in two places only: [`Redactor::for_need`] (no credential —
+/// byte-identical to the streaming runner's earlier behaviour) and
+/// [`CredentialedCommand::stream`], the one holder of a supplied token. The
+/// token field is private, so no other module can build a redactor that
+/// carries, or omits, a credential it does not own.
+pub(crate) struct Redactor {
+    /// Whether collected output gets [`redact_output`]; live records always
+    /// get URL redaction, as they did before.
+    remote: bool,
+    token: Option<Vec<u8>>,
+}
+
+impl Redactor {
+    pub(crate) fn for_need(need: super::NetworkNeed) -> Self {
+        Self {
+            remote: need == super::NetworkNeed::Remote,
+            token: None,
+        }
+    }
+
+    /// Test-only: a credential-bearing redactor without a spawned command,
+    /// for the pure record/flush tests in `git_cmd`.
+    #[cfg(test)]
+    pub(crate) fn with_credential_for_test(token: &str) -> Self {
+        Self {
+            remote: true,
+            token: Some(token.as_bytes().to_vec()),
+        }
+    }
+
+    fn token(&self) -> Option<&[u8]> {
+        self.token.as_deref().filter(|t| !t.is_empty())
+    }
+
+    /// Split an over-long, undelimited pending buffer for a forced flush
+    /// (#899 review R1). Returns `(emit, keep)`.
+    ///
+    /// A fixed "keep the last `len - 1` bytes" carry is not enough: when a
+    /// **complete** credential sits just before the cut (followed by fewer
+    /// than `len - 1` other bytes), that carry cuts *through* it, and the two
+    /// halves reach the callback as separate records neither of which matches
+    /// exactly. So:
+    ///
+    /// 1. every complete credential occurrence in the whole buffer is
+    ///    replaced first, so nothing complete can be cut; then
+    /// 2. only the longest suffix that is a proper prefix of the credential
+    ///    (the start of an occurrence that may still be arriving) is kept
+    ///    back, at most `len - 1` bytes — so `keep` stays bounded.
+    ///
+    /// Self-overlapping credentials are handled because step 2 tests every
+    /// suffix length, longest first, rather than assuming one alignment.
+    /// Without a credential this is `(pending, [])`: the pre-#899 flush.
+    pub(crate) fn split_for_flush(&self, pending: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+        let Some(token) = self.token() else {
+            return (pending, Vec::new());
+        };
+        let mut emit = redact_literal(&pending, token);
+        let keep = partial_prefix_suffix_len(&emit, token);
+        let keep = emit.split_off(emit.len() - keep);
+        (emit, keep)
+    }
+
+    /// The exact-bytes / partial-tail / URL / exact-bytes pipeline every
+    /// sink shares. `cut` says the bytes end where *this server* stopped
+    /// reading (a capture cap, a cancel), so a trailing proper prefix of the
+    /// credential there is the start of a credential, not ordinary text.
+    fn scrub(&self, raw: &[u8], cut: bool, url: bool) -> Vec<u8> {
+        let Some(token) = self.token() else {
+            return if url { redact_bytes(raw) } else { raw.to_vec() };
+        };
+        let mut bytes = redact_literal(raw, token);
+        if cut {
+            bytes = redact_truncated_tail(bytes, token);
+        }
+        if url {
+            bytes = redact_bytes(&bytes);
+        }
+        redact_literal(&bytes, token)
+    }
+
+    /// One live record, ready for the callback.
+    pub(crate) fn record(&self, record: &[u8]) -> Option<String> {
+        self.record_inner(record, false)
+    }
+
+    /// The last record of a run. `cut` is true when the run was cancelled,
+    /// i.e. this server stopped the stream mid-record.
+    pub(crate) fn final_record(&self, record: &[u8], cut: bool) -> Option<String> {
+        self.record_inner(record, cut)
+    }
+
+    fn record_inner(&self, record: &[u8], cut: bool) -> Option<String> {
+        // Exact bytes (and any cut tail) are scrubbed on the raw record, before
+        // the lossy UTF-8 decode, so an invalid byte next to the credential
+        // cannot change what is matched. Live records have always had URL
+        // redaction regardless of tier, and still do.
+        let scrubbed = self.scrub(record, cut, true);
+        let text = String::from_utf8_lossy(&scrubbed);
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    }
+
+    /// The collected output. `stdout_cut` / `stderr_cut` say a capture cap or
+    /// a cancel cut that stream short; a cut can land inside the credential,
+    /// leaving a prefix no exact match can see, so a cut stream also loses any
+    /// trailing proper prefix of the credential.
+    pub(crate) fn output(&self, output: Output, stdout_cut: bool, stderr_cut: bool) -> Output {
+        if self.token().is_none() && !self.remote {
+            return output;
+        }
+        Output {
+            status: output.status,
+            stdout: self.scrub(&output.stdout, stdout_cut, self.remote),
+            stderr: self.scrub(&output.stderr, stderr_cut, self.remote),
+        }
+    }
+}
+
+/// The length of the longest suffix of `bytes` that is a **proper** prefix
+/// of `secret` (0 when none). Every length is tried, longest first, so a
+/// self-overlapping secret (`abab…`) keeps the longest live alignment.
+fn partial_prefix_suffix_len(bytes: &[u8], secret: &[u8]) -> usize {
+    let longest = secret.len().saturating_sub(1).min(bytes.len());
+    (1..=longest)
+        .rev()
+        .find(|&k| bytes.ends_with(&secret[..k]))
+        .unwrap_or(0)
+}
+
+/// Replace the longest proper prefix of `secret` that `bytes` ends with.
+fn redact_truncated_tail(mut bytes: Vec<u8>, secret: &[u8]) -> Vec<u8> {
+    let k = partial_prefix_suffix_len(&bytes, secret);
+    if k > 0 {
+        bytes.truncate(bytes.len() - k);
+        bytes.extend_from_slice(REDACTED_CREDENTIAL);
+    }
+    bytes
 }
 
 /// A sealed command for the phase after credential use has ended: clone's
@@ -389,7 +900,7 @@ pub(crate) fn network_command_without_credential(
     repo: &Path,
     args: &[&str],
 ) -> UntrustedCheckoutCommand {
-    let full = compose_network_args(args, None);
+    let full = compose_network_args(args, &[], &[]);
     UntrustedCheckoutCommand(
         spawn::checkout_command_async(policy, repo, &full)
             .with_network_transport_policy()
@@ -593,10 +1104,17 @@ pub(crate) fn redact_output(output: Output) -> Output {
 }
 
 fn redact_output_with_credential(output: Output, token: Option<&[u8]>) -> Output {
-    let output = redact_output(output);
     let Some(token) = token.filter(|value| !value.is_empty()) else {
-        return output;
+        return redact_output(output);
     };
+    // Exact bytes first, on the raw capture, so no URL rewrite can ever run
+    // over an unredacted credential; then the URL pass; then the exact pass
+    // again over what the URL pass left.
+    let output = redact_output(Output {
+        status: output.status,
+        stdout: redact_literal(&output.stdout, token),
+        stderr: redact_literal(&output.stderr, token),
+    });
     Output {
         status: output.status,
         stdout: redact_literal(&output.stdout, token),
@@ -768,7 +1286,7 @@ mod tests {
     /// executable selector reopens.
     #[test]
     fn forced_network_args_pin_template_alternate_refs_and_maintenance() {
-        let args = compose_network_args(&["fetch", "origin"], None);
+        let args = compose_network_args(&["fetch", "origin"], &[], &[]);
         for required in [
             "init.templateDir=",
             "core.alternateRefsCommand=true",
@@ -1103,6 +1621,431 @@ mod tests {
              reader (or a future edit) where the token is expected to come \
              from: {cfg}"
         );
+    }
+
+    // --- credentialed_fetch_command (#899) ------------------------------
+
+    /// An initialised repository with no commit. These tests only need a
+    /// path `policy_for` accepts; unlike [`fixture`], this needs no author
+    /// identity, so it also runs on a host with no global Git identity.
+    fn initialised_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        super::run_fixture_git(dir.path(), ["init", "-q"]);
+        dir
+    }
+
+    /// The credential-bearing fetch's argv, observed from a real spawn of a
+    /// fake `git` and from the kernel's own `/proc/self/cmdline`: Git-Vista's
+    /// helper is URL-scoped and composed **after** the empty reset, hooks are
+    /// pointed at `/dev/null`, submodule recursion is off, and the credential
+    /// appears in neither argv view. The composed environment carries it.
+    ///
+    /// MUTATION: drop the scope from the helper key (back to an unscoped
+    /// `credential.helper=`) — the scoped-key assertion fails here, and
+    /// `fetch_suite::a_saved_credential_is_never_offered_outside_its_scope`
+    /// fails behaviourally.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn the_credentialed_fetch_argv_is_scoped_isolated_and_token_free() {
+        let token = format!("gvfake{}argv", "issue899");
+        let repo = initialised_repo();
+        let policy = production_policy(repo.path());
+        let dumper = credential_probe_dumper(repo.path());
+        let credential = ScopedCredential::for_test_scope(token.clone(), "http://127.0.0.1:9418")
+            .admitted_for_test("http://127.0.0.1:9418/upstream.git");
+
+        let command = credentialed_fetch_command(
+            &policy,
+            repo.path(),
+            &["fetch", "--progress", "origin"],
+            &credential,
+        )
+        .expect("a fetch is accepted");
+        assert_eq!(
+            command.credential_env_for_test().as_deref(),
+            Some(token.as_str()),
+            "the composed command must carry the credential for the helper"
+        );
+        let out = command
+            .pinned_env_for_test(&[("PATH", dumper), ("HOME", std::env::var("HOME").unwrap())])
+            .output()
+            .await
+            .expect("fake git runs");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut lines = text.lines();
+        let argv: Vec<&str> = lines
+            .next()
+            .expect("argv line")
+            .trim_end_matches('\u{1f}')
+            .split('\u{1f}')
+            .collect();
+        let kernel = lines.next().expect("cmdline line");
+        assert!(!argv.iter().any(|a| a.contains(&token)), "{argv:?}");
+        assert!(!kernel.contains(&token), "{kernel}");
+
+        let position = |needle: &dyn Fn(&str) -> bool| argv.iter().position(|a| needle(a));
+        let reset = position(&|a| a == "credential.helper=").expect("helper reset");
+        let scoped = position(&|a| a.starts_with("credential.http://127.0.0.1:9418.helper=!"))
+            .expect("the helper must be scoped to the credential's URL");
+        assert!(reset < scoped, "the scoped helper must follow the reset");
+        assert!(
+            argv[scoped].contains(spawn::CREDENTIAL_TOKEN_VAR),
+            "the helper names the variable, never the value"
+        );
+        assert!(
+            !argv.iter().any(|a| a.starts_with("credential.helper=!")),
+            "an unscoped helper would offer the credential to every host"
+        );
+        assert!(argv.contains(&"core.hooksPath=/dev/null"), "{argv:?}");
+        assert!(
+            argv.contains(&"http.http://127.0.0.1:9418/upstream.git.sslVerify=true"),
+            "TLS verification is pinned at the admitted URL: {argv:?}"
+        );
+        let subcommand = position(&|a| a == "fetch").expect("subcommand");
+        assert_eq!(argv[subcommand + 1], "--upload-pack=git-upload-pack");
+        assert_eq!(argv[subcommand + 2], "--no-recurse-submodules");
+        assert_eq!(&argv[subcommand + 3..], ["--progress", "origin"]);
+    }
+
+    /// The isolation options are argued for a fetch, so nothing else may be
+    /// built through this constructor.
+    #[tokio::test]
+    async fn the_credentialed_fetch_constructor_refuses_other_subcommands() {
+        let repo = initialised_repo();
+        let policy = production_policy(repo.path());
+        for args in [
+            &["push", "origin", "main"][..],
+            &["ls-remote", "origin"],
+            &[],
+        ] {
+            let credential =
+                ScopedCredential::for_test_scope(format!("gvfake{}", "refuse"), "https://x");
+            assert!(
+                credentialed_fetch_command(&policy, repo.path(), args, &credential).is_err(),
+                "{args:?} must be refused"
+            );
+        }
+    }
+
+    /// A credential Git's line protocol cannot carry is never supplied.
+    #[tokio::test]
+    async fn an_untransportable_credential_is_not_supplied() {
+        let repo = initialised_repo();
+        let policy = production_policy(repo.path());
+        for bad in ["", "a\nb", "a\rb", "a\0b"] {
+            // Admitted, so the transportability check is what refuses.
+            let credential = ScopedCredential::for_test_scope(bad.to_string(), "https://x")
+                .admitted_for_test("https://x/r.git");
+            let command =
+                credentialed_fetch_command(&policy, repo.path(), &["fetch", "origin"], &credential)
+                    .expect("a fetch is accepted");
+            assert_eq!(command.credential_env_for_test(), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_loses_the_exact_credential_and_url_secrets() {
+        let token = format!("gvfake{}record", "issue899");
+        let redactor = Redactor::with_credential_for_test(&token);
+        let raw = format!("fatal: remote error: token {token} via https://u:pw@h.invalid/r?x=1");
+        let record = redactor.record(raw.as_bytes()).expect("non-empty");
+        assert!(!record.contains(&token), "{record}");
+        assert!(!record.contains("pw"), "{record}");
+        assert!(record.contains(REDACTED_CREDENTIAL_TEXT), "{record}");
+        assert!(record.contains("h.invalid/r"), "{record}");
+
+        // Without a credential: exactly the pre-#899 live redaction.
+        let plain = Redactor::for_need(super::super::NetworkNeed::Remote)
+            .record(raw.as_bytes())
+            .unwrap();
+        assert_eq!(plain, redact_url_userinfo(raw.trim()));
+        assert!(plain.contains(&token), "control: nothing else removes it");
+    }
+
+    /// A capture cap can cut the credential; the truncated prefix is redacted
+    /// only when the stream really was truncated.
+    #[test]
+    fn a_truncated_capture_loses_a_trailing_credential_prefix() {
+        let token = format!("gvfake{}tail", "issue899");
+        let redactor = Redactor::with_credential_for_test(&token);
+        let cut = format!("progress {}", &token[..token.len() - 3]);
+        let raw = || Output {
+            status: std::process::ExitStatus::default(),
+            stdout: cut.clone().into_bytes(),
+            stderr: cut.clone().into_bytes(),
+        };
+        let truncated = redactor.output(raw(), true, true);
+        for stream in [&truncated.stdout, &truncated.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            assert!(!text.contains(&token[..token.len() - 3]), "{text}");
+            assert!(text.ends_with(REDACTED_CREDENTIAL_TEXT), "{text}");
+        }
+        let whole = redactor.output(raw(), false, false);
+        assert_eq!(
+            whole.stdout,
+            cut.as_bytes(),
+            "an untruncated stream is not trimmed on suspicion"
+        );
+    }
+
+    const REDACTED_CREDENTIAL_TEXT: &str = "[REDACTED-CREDENTIAL]";
+
+    /// #899 review R2: exact replacement runs before the URL pass, so the
+    /// marker it leaves must not end a URL authority or path early. Pinned
+    /// literally, and against every delimiter the URL pass uses.
+    #[test]
+    fn the_redaction_marker_contains_no_url_delimiter() {
+        assert_eq!(REDACTED_CREDENTIAL, REDACTED_CREDENTIAL_TEXT.as_bytes());
+        for b in REDACTED_CREDENTIAL {
+            assert!(
+                !b.is_ascii_whitespace() && !b.is_ascii_control(),
+                "marker byte {b:#x} ends a URL"
+            );
+            assert!(
+                !b"/?#@:&=\"'<>`".contains(b),
+                "marker byte {:?} is a URL delimiter",
+                *b as char
+            );
+        }
+    }
+
+    /// #899 review R2, the reviewer's case and its variants: the credential
+    /// **inside** a URL — as the password, as the user, as a query value —
+    /// on every sink: a live record, a cut final record, the collected
+    /// output (cut and uncut), with invalid UTF-8 beside it, and clone's
+    /// `redact_output_with_credential`. Neither the credential, nor the rest
+    /// of the userinfo, nor the query may survive; the host and path do.
+    ///
+    /// MUTATION: restore the spaced marker (`[REDACTED CREDENTIAL]`) — the
+    /// userinfo/query assertions fail for the in-URL cases.
+    #[test]
+    fn a_credential_inside_a_url_takes_the_whole_userinfo_and_query_with_it() {
+        let token = format!("gvfake{}inurl", "issue899");
+        let redactor = Redactor::with_credential_for_test(&token);
+        let cases = [
+            format!("https://review-user:{token}@example.invalid/repo?private-query=review-only"),
+            format!("https://{token}@example.invalid/repo?private-query=review-only"),
+            format!("https://{token}:x-oauth@example.invalid/repo?private-query=review-only"),
+            format!("https://example.invalid/repo?access_token={token}&private-query=review-only"),
+        ];
+        let check = |sink: &str, text: &str| {
+            for gone in [
+                token.as_str(),
+                "review-user",
+                "x-oauth",
+                "private-query",
+                "review-only",
+            ] {
+                assert!(!text.contains(gone), "{sink}: {gone:?} survived: {text}");
+            }
+            assert!(text.contains("example.invalid/repo"), "{sink}: {text}");
+        };
+        for url in &cases {
+            let line = format!("fatal: unable to access '{url}': 401");
+            check("record", &redactor.record(line.as_bytes()).unwrap());
+            check(
+                "cut final record",
+                &redactor.final_record(line.as_bytes(), true).unwrap(),
+            );
+
+            let mut lossy = b"\xff\xfe ".to_vec();
+            lossy.extend_from_slice(line.as_bytes());
+            lossy.extend_from_slice(b" \xc3");
+            check("lossy record", &redactor.record(&lossy).expect("non-empty"));
+
+            for (stdout_cut, stderr_cut) in [(false, false), (true, true)] {
+                let out = redactor.output(
+                    Output {
+                        status: std::process::ExitStatus::default(),
+                        stdout: lossy.clone(),
+                        stderr: line.clone().into_bytes(),
+                    },
+                    stdout_cut,
+                    stderr_cut,
+                );
+                check("output stdout", &String::from_utf8_lossy(&out.stdout));
+                check("output stderr", &String::from_utf8_lossy(&out.stderr));
+            }
+
+            let clone = redact_output_with_credential(
+                Output {
+                    status: std::process::ExitStatus::default(),
+                    stdout: line.clone().into_bytes(),
+                    stderr: lossy.clone(),
+                },
+                Some(token.as_bytes()),
+            );
+            check("clone stdout", &String::from_utf8_lossy(&clone.stdout));
+            check("clone stderr", &String::from_utf8_lossy(&clone.stderr));
+        }
+    }
+
+    // --- admission (#899 review R3/R4) ----------------------------------
+
+    fn facts(url: &str) -> TransportFacts {
+        TransportFacts {
+            remote_urls: vec![url.to_string()],
+            remote_vcs: false,
+            remote_proxy: false,
+            http_config: Vec::new(),
+            env: Vec::new(),
+        }
+    }
+
+    fn github() -> ScopedCredential {
+        ScopedCredential::for_github(format!("gvfake{}admit", "issue899"))
+    }
+
+    /// The intended origin, including spellings Git treats as the same one,
+    /// is admitted; every other origin — SSH, scp-like, local paths, other
+    /// hosts and ports, plain HTTP, look-alike hosts, userinfo, queries — is
+    /// not. The admitted URL is the one checked, nothing else.
+    #[test]
+    fn only_the_credentials_own_https_origin_is_admitted() {
+        for url in [
+            "https://github.com/owner/repo.git",
+            "https://github.com/owner/repo",
+            "https://GitHub.com/owner/repo.git",
+            "https://github.com:443/owner/repo.git",
+        ] {
+            let admitted = github().admit(&facts(url));
+            assert!(admitted.is_ok(), "{url}: {:?}", admitted.err());
+            assert_eq!(admitted.unwrap().admitted_url.as_deref(), Some(url));
+        }
+        for url in [
+            "git@github.com:owner/repo.git",
+            "ssh://git@github.com/owner/repo.git",
+            "git://github.com/owner/repo.git",
+            "http://github.com/owner/repo.git",
+            "https://github.com:8443/owner/repo.git",
+            "https://gist.github.com/owner/repo.git",
+            "https://github.com.evil.invalid/owner/repo.git",
+            "https://evil.invalid/github.com/owner/repo.git",
+            "https://github.com./owner/repo.git",
+            "https://user@github.com/owner/repo.git",
+            "https://user:pw@github.com/owner/repo.git",
+            "https://github.com/owner/repo.git?x=1",
+            "https://github.com/owner/repo.git#frag",
+            "https://github.com/owner/repo.git=x",
+            "https://github.com/own er/repo.git",
+            "/srv/git/repo.git",
+            "file:///srv/git/repo.git",
+            "../repo",
+            "",
+        ] {
+            assert!(github().admit(&facts(url)).is_err(), "{url} admitted");
+        }
+        let mut two = facts("https://github.com/a/b.git");
+        two.remote_urls.push("https://github.com/a/c.git".into());
+        assert!(github().admit(&two).is_err(), "two URLs");
+        let mut none = facts("x");
+        none.remote_urls.clear();
+        assert!(github().admit(&none).is_err(), "no URL");
+    }
+
+    /// Repository-controllable settings that would unverify TLS, route the
+    /// request elsewhere or attach other secrets withhold the credential;
+    /// reviewed knobs do not. Values are synthetic.
+    #[test]
+    fn unsafe_http_and_remote_settings_withhold_the_credential() {
+        let url = "https://github.com/owner/repo.git";
+        let with = |key: &str, value: Option<&str>| {
+            let mut f = facts(url);
+            f.http_config = vec![(key.to_string(), value.map(str::to_string))];
+            f
+        };
+        for (key, value) in [
+            ("http.sslverify", Some("false")),
+            ("http.sslverify", Some("0")),
+            ("http.sslverify", Some("off")),
+            ("http.sslverify", Some("")),
+            ("http.sslverify", Some("maybe")),
+            ("http.sslcainfo", Some("/tmp/synthetic-ca.pem")),
+            ("http.sslcapath", Some("/tmp/synthetic-ca")),
+            ("http.sslcert", Some("/tmp/synthetic-cert.pem")),
+            ("http.sslkey", Some("/tmp/synthetic-key.pem")),
+            ("http.sslbackend", Some("synthetic")),
+            ("http.sslversion", Some("tlsv1.0")),
+            ("http.proxy", Some("http://proxy.synthetic.invalid:3128")),
+            ("http.proxysslverify", Some("false")),
+            ("http.followredirects", Some("true")),
+            ("http.followredirects", None),
+            ("http.extraheader", Some("X-Synthetic: 1")),
+            ("http.cookiefile", Some("/tmp/synthetic-cookies")),
+            ("http.curloptresolve", Some("github.com:443:192.0.2.1")),
+            ("http.delegation", Some("always")),
+            ("http.some-future-key", Some("1")),
+        ] {
+            let refused = github().admit(&with(key, value));
+            let reason = refused
+                .err()
+                .unwrap_or_else(|| panic!("{key}={value:?} admitted"));
+            for secret in ["synthetic", "192.0.2.1", "gvfake"] {
+                assert!(
+                    !reason.contains(secret),
+                    "{key}: reason leaks a value: {reason}"
+                );
+            }
+        }
+        for (key, value) in [
+            ("http.sslverify", Some("true")),
+            ("http.sslverify", None),
+            ("http.followredirects", Some("initial")),
+            ("http.followredirects", Some("false")),
+            ("http.version", Some("HTTP/2")),
+            ("http.lowspeedtime", Some("30")),
+            ("http.postbuffer", Some("524288000")),
+            ("http.useragent", Some("synthetic")),
+        ] {
+            assert!(github().admit(&with(key, value)).is_ok(), "{key}={value:?}");
+        }
+
+        let mut vcs = facts(url);
+        vcs.remote_vcs = true;
+        assert!(github().admit(&vcs).is_err(), "remote helper");
+        let mut proxy = facts(url);
+        proxy.remote_proxy = true;
+        assert!(github().admit(&proxy).is_err(), "per-remote proxy");
+
+        for (name, value, admitted) in [
+            ("GIT_SSL_NO_VERIFY", "1", false),
+            ("GIT_TRACE_CURL", "1", false),
+            ("GIT_CURL_VERBOSE", "1", false),
+            ("GIT_TRACE_REDACT", "0", false),
+            ("GIT_TRACE_REDACT", "1", true),
+        ] {
+            let mut f = facts(url);
+            f.env = vec![(name.to_string(), value.to_string())];
+            assert_eq!(github().admit(&f).is_ok(), admitted, "{name}={value}");
+        }
+    }
+
+    /// Fail closed by construction: a credential nobody admitted builds the
+    /// plain credentialless fetch — no token in the environment, no helper,
+    /// no hook or recursion override — whatever its token and scope.
+    #[tokio::test]
+    async fn an_unadmitted_credential_builds_the_plain_fetch() {
+        let repo = initialised_repo();
+        let policy = production_policy(repo.path());
+        let credential = ScopedCredential::for_test_scope(
+            format!("gvfake{}unadmitted", "issue899"),
+            "https://x",
+        );
+        let command =
+            credentialed_fetch_command(&policy, repo.path(), &["fetch", "origin"], &credential)
+                .expect("a fetch is accepted");
+        assert_eq!(command.credential_env_for_test(), None);
+        assert!(command.token.is_none());
+
+        // An admitted URL that is not on the scope (a hand-built mismatch)
+        // is refused at the constructor too: the scope is a second boundary.
+        let mismatched =
+            ScopedCredential::for_test_scope(format!("gvfake{}mismatch", "issue899"), "https://x")
+                .admitted_for_test("https://y/r.git");
+        let command =
+            credentialed_fetch_command(&policy, repo.path(), &["fetch", "origin"], &mismatched)
+                .expect("a fetch is accepted");
+        assert_eq!(command.credential_env_for_test(), None);
     }
 
     // --- redact_url_userinfo, pure -------------------------------------

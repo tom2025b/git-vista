@@ -287,6 +287,15 @@ pub(crate) struct SandboxedCommand {
     command: tokio::process::Command,
     restrict_network_transports: bool,
     restrict_checkout_git_config: bool,
+    /// Remove every supported credential **source** variable
+    /// ([`crate::token_store::TOKEN_SOURCE_ENV_VARS`]) at completion, and —
+    /// unless this command deliberately supplies one through
+    /// [`Self::credential_env`] — the dedicated [`CREDENTIAL_TOKEN_VAR`] too
+    /// (#899 review round 2). See [`Self::without_credential_sources`].
+    scrub_credential_sources: bool,
+    /// Set by [`Self::credential_env`]: [`CREDENTIAL_TOKEN_VAR`] carries the
+    /// value Git-Vista put there and survives the completion scrub.
+    supplies_credential: bool,
 }
 
 /// The one environment variable a production caller may set on a
@@ -339,6 +348,19 @@ pub(crate) struct SandboxedCommand {
 /// hooks. Those descendants can read this variable from their environment.
 /// Reuse therefore still requires a separate credential-isolation decision,
 /// not just relying on the configured helper chain being reset.
+///
+/// #899 made that decision for `git fetch` only (Fetch and Pull's fetch
+/// step), in `network_exec::credentialed_fetch_command`: the helper is
+/// URL-scoped to HTTPS `github.com`, `core.hooksPath=/dev/null` runs no hook
+/// while the variable exists, and `--no-recurse-submodules` keeps submodule
+/// repositories' own config from choosing a descendant. The variable is set
+/// only for a fetch whose effective (post-`insteadOf`) URL was admitted by
+/// `ScopedCredential::admit` — the credential's own HTTPS origin, with no
+/// repository `http.*`/proxy/remote-helper setting that could unverify TLS
+/// or route the request elsewhere. Every other fetch (SSH, local, other
+/// hosts, refused settings) is the plain credentialless one, with its
+/// original hooks and recursion. Push and pull's integration half remain
+/// credentialless.
 pub(crate) const CREDENTIAL_TOKEN_VAR: &str = "GIT_VISTA_CREDENTIAL_TOKEN";
 
 /// The config half of clone-template neutralization. Kept beside the
@@ -392,20 +414,60 @@ impl SandboxedCommand {
         }
     }
 
+    /// Strip the saved token's ambient **sources** from this child (#899
+    /// review round 2).
+    ///
+    /// Git-Vista's saved token may come from `GIT_VISTA_GITHUB_TOKEN` or
+    /// `GH_TOKEN` in the server's own environment
+    /// ([`crate::token_store::TOKEN_SOURCE_ENV_VARS`] — the one list of those
+    /// names; no second copy here). A fetch that is *not* admitted for the
+    /// credential (SSH, local, another origin) must not hand that same value
+    /// to the remote's repository hooks through the inherited environment, any
+    /// more than through [`CREDENTIAL_TOKEN_VAR`]. An inherited
+    /// [`CREDENTIAL_TOKEN_VAR`] is removed as well, unless this command
+    /// supplies its own through [`Self::credential_env`].
+    ///
+    /// A flag applied at completion, like the Network transport policy, so
+    /// test-only environment replacement (`pinned_env_for_test`) cannot
+    /// re-inject what production removes. Every other variable — terminal,
+    /// locale, `SSH_AUTH_SOCK`, proxies — is untouched.
+    pub(crate) fn without_credential_sources(mut self) -> Self {
+        self.scrub_credential_sources = true;
+        self
+    }
+
+    fn apply_credential_source_policy(&mut self) {
+        if self.scrub_credential_sources {
+            for var in crate::token_store::TOKEN_SOURCE_ENV_VARS {
+                self.command.env_remove(var);
+            }
+            if !self.supplies_credential {
+                self.command.env_remove(CREDENTIAL_TOKEN_VAR);
+            }
+        }
+    }
+
     fn apply_completion_policies(&mut self) {
         self.apply_network_transport_policy();
         self.apply_checkout_git_config_policy();
+        self.apply_credential_source_policy();
     }
 
     /// Set [`CREDENTIAL_TOKEN_VAR`] to `token` on this command's environment —
     /// the one deliberate exception to "no `env`", see that constant's doc.
     /// Never call this with a value that did not come from Git-Vista's own
     /// token source; it is not a general secret-passing mechanism.
+    ///
+    /// The source variables are removed here and again at completion
+    /// ([`Self::without_credential_sources`]), so the child holds the token
+    /// under exactly one name.
     pub(crate) fn credential_env(mut self, token: &str) -> Self {
         for var in crate::token_store::TOKEN_SOURCE_ENV_VARS {
             self.command.env_remove(var);
         }
         self.command.env(CREDENTIAL_TOKEN_VAR, token);
+        self.supplies_credential = true;
+        self.scrub_credential_sources = true;
         self
     }
 
@@ -568,6 +630,8 @@ fn command_from_argv(argv: Vec<std::ffi::OsString>) -> SandboxedCommand {
         command: cmd,
         restrict_network_transports: false,
         restrict_checkout_git_config: false,
+        scrub_credential_sources: false,
+        supplies_credential: false,
     }
 }
 
@@ -763,6 +827,8 @@ mod tests {
             command,
             restrict_network_transports: true,
             restrict_checkout_git_config: true,
+            scrub_credential_sources: false,
+            supplies_credential: false,
         }
         .pinned_env_for_test(&[
             ("GIT_CONFIG_NOSYSTEM", "hostile-system-value"),
@@ -795,6 +861,73 @@ mod tests {
             EMPTY_INIT_TEMPLATE_CONFIG, "init.templateDir=",
             "the config-level template selector must remain empty"
         );
+    }
+
+    /// #899 review round 2: the credential-source scrub acts at completion,
+    /// after a wholesale environment replacement that re-injects synthetic
+    /// values for every source name and the dedicated channel. A
+    /// credential-free command loses all of them; a command that supplies its
+    /// own credential keeps exactly the channel; an unscrubbed command (the
+    /// control) keeps everything, so the probe really sees the injected values.
+    #[tokio::test]
+    async fn the_credential_source_scrub_survives_environment_replacement() {
+        let names: Vec<&str> = crate::token_store::TOKEN_SOURCE_ENV_VARS
+            .iter()
+            .copied()
+            .chain([CREDENTIAL_TOKEN_VAR])
+            .collect();
+        let profile: Vec<(String, String)> = names
+            .iter()
+            .map(|n| (n.to_string(), format!("gvfake{}{n}", "scrub")))
+            .chain([("GV899_UNRELATED".to_string(), "kept".to_string())])
+            .collect();
+        let probe = |scrub: bool, supplies: bool| SandboxedCommand {
+            command: tokio::process::Command::new("/usr/bin/env"),
+            restrict_network_transports: false,
+            restrict_checkout_git_config: false,
+            scrub_credential_sources: scrub,
+            supplies_credential: supplies,
+        };
+        let present = |out: &std::process::Output, name: &str| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|l| l.starts_with(&format!("{name}=")))
+        };
+
+        let control = probe(false, false)
+            .pinned_env_for_test(&profile)
+            .output()
+            .await
+            .unwrap();
+        for name in &names {
+            assert!(present(&control, name), "control: {name} not injected");
+        }
+
+        let free = probe(true, false)
+            .pinned_env_for_test(&profile)
+            .output()
+            .await
+            .unwrap();
+        for name in &names {
+            assert!(
+                !present(&free, name),
+                "{name} reached a credential-free child"
+            );
+        }
+        assert!(present(&free, "GV899_UNRELATED"));
+
+        let supplied = probe(true, true)
+            .pinned_env_for_test(&profile)
+            .output()
+            .await
+            .unwrap();
+        for name in crate::token_store::TOKEN_SOURCE_ENV_VARS {
+            assert!(
+                !present(&supplied, name),
+                "{name} reached a credentialed child"
+            );
+        }
+        assert!(present(&supplied, CREDENTIAL_TOKEN_VAR));
     }
 
     /// An allowlisted name that the source does not have must not be
