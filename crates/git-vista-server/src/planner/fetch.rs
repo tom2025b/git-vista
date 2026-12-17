@@ -257,6 +257,16 @@ pub(super) async fn run_fetch(
         }
     };
 
+    // #899: resolved before the pre-spawn cancel check below, not after it,
+    // so a cancel that lands while a (bounded) keyring lookup is answering
+    // still stops the fetch before anything is spawned. Then admitted (review
+    // R3/R4): `None` unless this remote's effective URL is the credential's
+    // origin and nothing Git would apply to it can redirect or unverify TLS.
+    let credential = match saved_credential(repo).await {
+        Some(credential) => admit_credential(repo, remote, endpoint, credential).await,
+        None => None,
+    };
+
     let cancel = crate::operations::cancel_signal();
     if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
         // Nothing spawned, so nothing can have moved — but the answer is
@@ -277,11 +287,18 @@ pub(super) async fn run_fetch(
     // build that overflows a 2 MiB test thread's stack. One allocation, on an
     // operation that is about to open a socket and receive a pack, is not a
     // cost worth measuring; the crash it prevents is.
+    //
+    // #899: the operator's saved credential, when it was admitted for this
+    // remote, goes through the sealed credential-bearing launcher — scoped to
+    // HTTPS github.com, redacted byte-exactly from every progress record and
+    // from the output. `None` (no credential, or one not admitted here) is
+    // exactly the credentialless spawn every fetch used before, hooks and
+    // submodule recursion included.
     let fetch_args: Vec<&str> = fetch_argv.iter().map(String::as_str).collect();
-    let run = Box::pin(crate::git_cmd::git_streamed_for(
+    let run = Box::pin(crate::git_cmd::git_streamed_for_with_credential(
         repo,
         &fetch_args,
-        need,
+        credential.as_ref(),
         cancel,
         |record| {
             if let Some(progress) = parse_progress(record) {
@@ -290,6 +307,7 @@ pub(super) async fn run_fetch(
         },
     ))
     .await;
+    drop(credential);
 
     let run = match run {
         Ok(run) => run,
@@ -337,6 +355,267 @@ pub(super) async fn run_fetch(
 
     journal_updates(repo, remote, &updated, "fetched").await;
     FetchStep::Completed { updated }
+}
+
+// ---------------------------------------------------------------------------
+// The saved credential (#899)
+// ---------------------------------------------------------------------------
+
+/// How long a fetch waits for the saved-credential lookup. The same budget
+/// the forge reader gives the same lookup (`handlers::forge`'s
+/// `TOKEN_BUDGET`): the keyring tier is synchronous D-Bus I/O that a locked
+/// store can stall on.
+#[cfg_attr(test, allow(dead_code))]
+const CREDENTIAL_LOOKUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The credential this fetch may offer, if any.
+///
+/// Production resolves the operator's saved token through the one sanctioned
+/// interface, `state::credential_token` (keyring, then environment, then the
+/// local token file — every caller of that interface sees the same answer),
+/// and scopes it to HTTPS `github.com`.
+///
+/// Under `cfg(test)` this **never** consults the real token store: a test
+/// that has not installed a fake credential for its own repository through
+/// [`test_credential::install`] gets `None`, i.e. the credentialless fetch
+/// every pre-#899 test was written against.
+async fn saved_credential(repo: &Path) -> Option<crate::sandbox::network_exec::ScopedCredential> {
+    #[cfg(test)]
+    {
+        test_credential::lookup(repo)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = repo;
+        resolve_saved_credential(crate::state::credential_token, CREDENTIAL_LOOKUP_BUDGET).await
+    }
+}
+
+/// Decide whether `credential` may be offered to this fetch of `remote`
+/// (#899 review R3/R4), from what **Git itself** resolves for the remote.
+///
+/// # The policy, and why each read is the one it is
+///
+/// * `git remote get-url --all <remote>` — the effective fetch URL after
+///   Git's own `url.<base>.insteadOf` rewriting, so a supported rewrite is
+///   judged by where it really goes. Exactly one URL, on exactly the
+///   credential's origin (scheme, host, port; no userinfo or query), or the
+///   credential is not offered. An SSH, local-path or other-host remote stops
+///   here, silently — that is the ordinary credentialless fetch, with its
+///   hooks and submodule recursion exactly as before.
+/// * `remote.<remote>.vcs` / `remote.<remote>.proxy` — a remote helper or a
+///   per-remote proxy would carry the request somewhere other than the
+///   admitted origin's TLS endpoint.
+/// * `git config -z --get-urlmatch http <url>` — every `http.*` setting that
+///   applies to **that** URL, with Git's own URL-specificity, include and
+///   scope resolution already done (so a repository's
+///   `http.https://github.com/owner/.sslVerify=false` is seen exactly when it
+///   would apply). The decision itself is
+///   [`crate::sandbox::network_exec::ScopedCredential::admit`]: an allowlist,
+///   so an unreviewed key withholds the credential.
+///
+/// The reads are Local-tier spawns with the same configuration scopes the
+/// fetch child reads (both keep operator-git parity). Any read that fails is
+/// a refusal: the fetch then runs credentialless and a private remote fails
+/// with Git's explicit authentication error. A refusal on the admitted origin
+/// is logged with its *reason* — a key or setting name, never a value, a URL
+/// or the token.
+///
+/// Residual, documented in the #899 handoff: the reads and the fetch are
+/// separate processes, so a writer that can change this repository's config
+/// in that window is not excluded here. `credentialed_fetch_command` pins
+/// `sslVerify=true` at the admitted URL to close the one setting such a race
+/// would most plausibly target.
+async fn admit_credential(
+    repo: &Path,
+    remote: &RemoteName,
+    endpoint: &str,
+    credential: crate::sandbox::network_exec::ScopedCredential,
+) -> Option<crate::sandbox::network_exec::ScopedCredential> {
+    let get_url = ["remote", "get-url", "--all", remote.as_str()];
+    let urls = local_git_lines(repo, &get_url).await?;
+    // Not this credential's origin (SSH, a local path, another host, more
+    // than one URL): the ordinary credentialless fetch, nothing to report.
+    let [url] = urls.as_slice() else {
+        return None;
+    };
+    if !credential.origin_matches(url) {
+        return None;
+    }
+
+    let refuse = |reason: &str| {
+        eprintln!(
+            "git-vista: {endpoint}: the saved credential is not offered to remote ‘{}’: \
+             {reason}; fetching without it",
+            remote.as_str()
+        );
+        None
+    };
+    let vcs_key = format!("remote.{}.vcs", remote.as_str());
+    let Some(remote_vcs) = local_git_config_is_set(repo, &vcs_key).await else {
+        return refuse("remote.<name>.vcs could not be read");
+    };
+    let proxy_key = format!("remote.{}.proxy", remote.as_str());
+    let Some(remote_proxy) = local_git_config_is_set(repo, &proxy_key).await else {
+        return refuse("remote.<name>.proxy could not be read");
+    };
+    let http_config = match local_http_config_for(repo, url).await {
+        Some(config) => config,
+        None => return refuse("the http.* settings for the remote could not be read"),
+    };
+    let env = crate::sandbox::network_exec::CREDENTIAL_UNSAFE_ENV
+        .iter()
+        .filter_map(|name| std::env::var(name).ok().map(|v| ((*name).to_string(), v)))
+        .collect();
+    let facts = crate::sandbox::network_exec::TransportFacts {
+        remote_urls: urls,
+        remote_vcs,
+        remote_proxy,
+        http_config,
+        env,
+    };
+    match credential.admit(&facts) {
+        Ok(admitted) => Some(admitted),
+        Err(reason) => refuse(&reason),
+    }
+}
+
+/// Non-empty stdout lines of a Local-tier read, or `None` if it failed.
+async fn local_git_lines(repo: &Path, args: &[&str]) -> Option<Vec<String>> {
+    let output = run_git(repo, NetworkNeed::Local, args).await.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// Whether config `key` is set at all (`git config --get`: 0 set, 1 unset;
+/// anything else — an unreadable or ambiguous config — is `None`).
+async fn local_git_config_is_set(repo: &Path, key: &str) -> Option<bool> {
+    let output = run_git(repo, NetworkNeed::Local, &["config", "--get-all", key])
+        .await
+        .ok()?;
+    match output.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+/// Every `http.*` setting that applies to `url`, as Git resolves it
+/// (`git config -z --get-urlmatch http <url>`): `(lowercased key, value)`,
+/// where a bare key (Git's implicit true) has no value. Exit 1 is "no
+/// setting applies"; any other failure is `None`.
+async fn local_http_config_for(repo: &Path, url: &str) -> Option<Vec<(String, Option<String>)>> {
+    let output = run_git(
+        repo,
+        NetworkNeed::Local,
+        &["config", "-z", "--get-urlmatch", "http", url],
+    )
+    .await
+    .ok()?;
+    match output.status.code() {
+        Some(0) => {}
+        Some(1) => return Some(Vec::new()),
+        _ => return None,
+    }
+    Some(parse_null_config(&output.stdout))
+}
+
+/// Parse `git config -z` output: `key\nvalue\0` entries, or `key\0` for a
+/// bare key.
+fn parse_null_config(stdout: &[u8]) -> Vec<(String, Option<String>)> {
+    stdout
+        .split(|b| *b == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let entry = String::from_utf8_lossy(entry);
+            match entry.split_once('\n') {
+                Some((key, value)) => (key.to_ascii_lowercase(), Some(value.to_string())),
+                None => (entry.to_ascii_lowercase(), None),
+            }
+        })
+        .collect()
+}
+
+/// Run a (blocking) token lookup on the blocking pool under `budget`.
+///
+/// Every failure — no token, a worker that panicked, a lookup that did not
+/// answer in time — is `None`: the fetch then runs credentialless, and a
+/// remote that needed the credential fails with Git's own explicit
+/// authentication error rather than this server inventing one. A timed-out
+/// lookup is logged (without any value: there is none to log).
+#[cfg_attr(test, allow(dead_code))]
+async fn resolve_saved_credential<F>(
+    resolve: F,
+    budget: std::time::Duration,
+) -> Option<crate::sandbox::network_exec::ScopedCredential>
+where
+    F: FnOnce() -> Option<String> + Send + 'static,
+{
+    match tokio::time::timeout(budget, tokio::task::spawn_blocking(resolve)).await {
+        Ok(Ok(token)) => token.map(crate::sandbox::network_exec::ScopedCredential::for_github),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            eprintln!(
+                "git-vista: the saved-credential lookup did not answer within {}s; \
+                 fetching without it",
+                budget.as_secs()
+            );
+            None
+        }
+    }
+}
+
+/// Test-only fake credentials, keyed by repository path.
+///
+/// A process-global map rather than a thread-local: the fetch suites run on
+/// multi-threaded runtimes, and a repository path is unique to the test that
+/// created its tempdir, so tests cannot see each other's entries. The token
+/// is whatever the test built at runtime; nothing here reads a real one.
+#[cfg(test)]
+pub(crate) mod test_credential {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static FAKES: Mutex<Option<HashMap<PathBuf, (String, String)>>> = Mutex::new(None);
+
+    /// Removes the entry on drop, so a failed assertion cannot leave a fake
+    /// credential behind for a later test that reuses the path.
+    pub(crate) struct Installed(PathBuf);
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            if let Some(map) = FAKES.lock().expect("fake credentials").as_mut() {
+                map.remove(&self.0);
+            }
+        }
+    }
+
+    /// Offer `token` to `scope` for every fetch of `repo` while the guard
+    /// lives.
+    pub(crate) fn install(repo: &Path, token: &str, scope: &str) -> Installed {
+        FAKES
+            .lock()
+            .expect("fake credentials")
+            .get_or_insert_with(HashMap::new)
+            .insert(repo.to_path_buf(), (token.to_string(), scope.to_string()));
+        Installed(repo.to_path_buf())
+    }
+
+    pub(super) fn lookup(repo: &Path) -> Option<crate::sandbox::network_exec::ScopedCredential> {
+        let guard = FAKES.lock().expect("fake credentials");
+        let (token, scope) = guard.as_ref()?.get(repo)?;
+        Some(crate::sandbox::network_exec::ScopedCredential::for_test_scope(token.clone(), scope))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -598,6 +877,42 @@ async fn journal_unobserved(repo: &Path, remote: &RemoteName, why: &str) {
 mod tests {
     use super::*;
     use git_vista_core::activity::{ActivitySource, RefsAtEvent};
+
+    /// #899: the production lookup's three outcomes. A token is scoped to
+    /// HTTPS github.com; no token is `None`; a lookup that outlives its budget
+    /// is `None` too (the fetch then runs credentialless and fails, if it must,
+    /// with Git's own explicit authentication error) rather than stalling the
+    /// fetch on a locked keyring.
+    #[tokio::test]
+    async fn the_saved_credential_lookup_scopes_or_gives_up_cleanly() {
+        let token = format!("gvfake{}", "lookup899");
+        let found =
+            resolve_saved_credential(move || Some(token), std::time::Duration::from_secs(5))
+                .await
+                .expect("a resolved token becomes a credential");
+        assert_eq!(found.scope_for_test(), "https://github.com");
+
+        assert!(
+            resolve_saved_credential(|| None, std::time::Duration::from_secs(5))
+                .await
+                .is_none()
+        );
+
+        let started = std::time::Instant::now();
+        let stalled = resolve_saved_credential(
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                Some("never-used".to_string())
+            },
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+        assert!(stalled.is_none(), "a stalled lookup must give up");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1000),
+            "the budget, not the stalled lookup, must bound the wait"
+        );
+    }
 
     #[test]
     fn classification_names_the_actionable_cause() {

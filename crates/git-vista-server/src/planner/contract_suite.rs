@@ -4838,9 +4838,11 @@ fn only_operations_with_a_real_cancellation_point_claim_to_be_cancellable() {
          honours_cancellation(FetchRemote) promises it does"
     );
     assert!(
-        src.contains("git_streamed_for("),
+        src.contains("git_streamed_for_with_credential("),
         "planner::fetch must run its git through the streaming, cancellable \
-         runner — the collecting `run_git` cannot be interrupted"
+         runner — the collecting `run_git` cannot be interrupted. #899: its \
+         credential-aware arity, which is `git_streamed_for` when no saved \
+         credential exists and shares `git_cmd::stream_spawned` when one does"
     );
 
     let pull_src = source("src/planner/pull.rs");

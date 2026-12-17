@@ -270,9 +270,7 @@ fn sandboxed(
     args: &[&str],
     declared: crate::sandbox::NetworkNeed,
 ) -> Result<crate::sandbox::spawn::SandboxedCommand, String> {
-    let read_only = crate::state::read_only_for_path(repo);
-    let need = crate::sandbox::reconcile_need(declared, args);
-    let policy = crate::sandbox::policy_for(repo, read_only, need).map_err(|e| e.to_string())?;
+    let (policy, need) = sandbox_policy(repo, args, declared)?;
     let cmd = if need == crate::sandbox::NetworkNeed::Remote {
         crate::sandbox::network_exec::network_command(&policy, repo, args)
     } else {
@@ -288,6 +286,21 @@ fn sandboxed(
         None => cmd,
     };
     Ok(cmd)
+}
+
+/// The policy half of [`sandboxed`]: the repository's trust state, the D3
+/// cross-checked network need, and the tier policy they select. Shared with
+/// [`git_streamed_for_with_credential`] so a credential-bearing fetch runs
+/// under exactly the policy a credentialless one would (#899).
+fn sandbox_policy(
+    repo: &Path,
+    args: &[&str],
+    declared: crate::sandbox::NetworkNeed,
+) -> Result<(crate::sandbox::Policy, crate::sandbox::NetworkNeed), String> {
+    let read_only = crate::state::read_only_for_path(repo);
+    let need = crate::sandbox::reconcile_need(declared, args);
+    let policy = crate::sandbox::policy_for(repo, read_only, need).map_err(|e| e.to_string())?;
+    Ok((policy, need))
 }
 
 /// [`sandboxed`] plus **one** extra read-write grant.
@@ -643,13 +656,13 @@ pub(crate) async fn git_streamed_for<F>(
     repo: &Path,
     args: &[&str],
     declared: crate::sandbox::NetworkNeed,
-    mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
-    mut on_line: F,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    on_line: F,
 ) -> std::io::Result<StreamedRun>
 where
     F: FnMut(&str),
 {
-    let mut child = sandboxed(repo, args, declared)
+    let child = sandboxed(repo, args, declared)
         .map_err(std::io::Error::other)?
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -658,7 +671,77 @@ where
         // the child must not be left running against a real remote.
         .kill_on_drop(true)
         .spawn()?;
+    let redactor = crate::sandbox::network_exec::Redactor::for_need(declared);
+    stream_spawned(child, &redactor, cancel, on_line).await
+}
 
+/// [`git_streamed_for`] for a `git fetch` that may need the operator's saved
+/// HTTPS credential (#899) — the one arity `planner::fetch::run_fetch` (and
+/// through it, Pull's fetch step) uses.
+///
+/// `credential: None` **is** [`git_streamed_for`] with
+/// [`crate::sandbox::NetworkNeed::Remote`]: same launcher, same argv, same
+/// redaction, so a public remote and an operator with no saved token see no
+/// difference at all.
+///
+/// With a credential, the policy is the one [`sandboxed`] would have built
+/// (via [`sandbox_policy`]), the launcher is
+/// [`crate::sandbox::network_exec::credentialed_fetch_command`] — Git-Vista's
+/// own helper, URL-scoped, behind the same helper reset and transport pins —
+/// and the run goes through the sealed
+/// [`crate::sandbox::network_exec::CredentialedCommand::stream`], which
+/// redacts the exact supplied bytes from every live record and from the
+/// collected output. Nothing here ever holds the spawned child or its raw
+/// bytes.
+///
+/// The `#[cfg(test)]` [`TEST_ENV_OVERRIDE`] is deliberately not applied on
+/// the credential-bearing leg: its wholesale environment replacement would
+/// erase the credential variable the launcher just set, and a test of this
+/// path must observe the production supply.
+pub(crate) async fn git_streamed_for_with_credential<F>(
+    repo: &Path,
+    args: &[&str],
+    credential: Option<&crate::sandbox::network_exec::ScopedCredential>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    on_line: F,
+) -> std::io::Result<StreamedRun>
+where
+    F: FnMut(&str),
+{
+    let declared = crate::sandbox::NetworkNeed::Remote;
+    let Some(credential) = credential else {
+        return git_streamed_for(repo, args, declared, cancel, on_line).await;
+    };
+    let (policy, need) = sandbox_policy(repo, args, declared).map_err(std::io::Error::other)?;
+    if need != crate::sandbox::NetworkNeed::Remote {
+        return Err(std::io::Error::other(
+            "a saved credential is only supplied to a Remote-tier spawn",
+        ));
+    }
+    crate::sandbox::network_exec::credentialed_fetch_command(&policy, repo, args, credential)
+        .map_err(std::io::Error::other)?
+        .stream(cancel, on_line)
+        .await
+}
+
+/// The streaming loop both [`git_streamed_for`] and the sealed
+/// credential-bearing command share (#899): one place reads stderr records,
+/// honours the cancel latch, caps the capture and redacts — so a credentialed
+/// fetch cannot quietly get a second, diverging copy of any of it.
+///
+/// `child` must have been spawned with stdin null, stdout and stderr piped
+/// and `kill_on_drop(true)`; both callers do exactly that immediately before
+/// calling this. Every byte handed to `on_line` or returned has been through
+/// `redactor`.
+pub(crate) async fn stream_spawned<F>(
+    mut child: tokio::process::Child,
+    redactor: &crate::sandbox::network_exec::Redactor,
+    mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    mut on_line: F,
+) -> std::io::Result<StreamedRun>
+where
+    F: FnMut(&str),
+{
     let Some(stderr) = child.stderr.take() else {
         return Err(std::io::Error::other("git stderr was not piped"));
     };
@@ -673,6 +756,7 @@ where
     let mut buf = [0u8; READ_CHUNK];
     let mut pending: Vec<u8> = Vec::new();
     let mut captured: Vec<u8> = Vec::new();
+    let mut stderr_truncated = false;
     let mut cancelled = false;
 
     loop {
@@ -694,12 +778,13 @@ where
         if read == 0 {
             break;
         }
-        if captured.len() < STDERR_CAPTURE_CAP {
-            let room = STDERR_CAPTURE_CAP - captured.len();
-            captured.extend_from_slice(&buf[..read.min(room)]);
+        let room = STDERR_CAPTURE_CAP.saturating_sub(captured.len());
+        if read > room {
+            stderr_truncated = true;
         }
+        captured.extend_from_slice(&buf[..read.min(room)]);
         pending.extend_from_slice(&buf[..read]);
-        emit_records(&mut pending, &mut on_line);
+        emit_records(&mut pending, redactor, &mut on_line);
         // `captured` is capped; `pending` must be too. It normally holds one
         // partial record (a git progress record is tens of bytes), but a
         // remote that streams without ever emitting `\r` or `\n` would
@@ -707,16 +792,25 @@ where
         // a peer, which is the shape every other reader in this file exists
         // to refuse. Flushing what we have as one record keeps the callback
         // fed and the buffer bounded.
+        //
+        // #899 (review R1): the flush first replaces every complete supplied
+        // credential in the whole buffer, then keeps back only a trailing
+        // proper prefix of it (fewer than its length; nothing without one),
+        // so a credential can never straddle the cut and reach the callback
+        // as two halves neither of which matches exactly.
         if pending.len() > MAX_PENDING_RECORD {
-            let oversized = std::mem::take(&mut pending);
-            emit_one(&oversized, &mut on_line);
+            flush_oversized(&mut pending, redactor, &mut on_line);
         }
     }
     // Whatever is left is a partial record; hand it over rather than drop it —
-    // a killed child's last words are exactly the interesting ones.
+    // a killed child's last words are exactly the interesting ones. After a
+    // cancel the tail ends where *this server* stopped reading, so it may end
+    // mid-credential: `final_record` then drops a trailing credential prefix.
     if !pending.is_empty() {
         let tail = std::mem::take(&mut pending);
-        emit_one(&tail, &mut on_line);
+        if let Some(text) = redactor.final_record(&tail, cancelled) {
+            on_line(&text);
+        }
     }
 
     let status = child.wait().await?;
@@ -731,23 +825,24 @@ where
     // a cancel that hangs for as long as the fetch would have taken is not a
     // cancel. Whatever was captured before the kill is the child's last words,
     // and that is what the caller gets.
-    let stdout = match stdout_task {
+    let (stdout, stdout_truncated) = match stdout_task {
         Some(task) if cancelled => {
             task.abort();
-            Vec::new()
+            (Vec::new(), false)
         }
         Some(task) => task.await.unwrap_or_default(),
-        None => Vec::new(),
+        None => (Vec::new(), false),
     };
 
     Ok(StreamedRun {
-        output: redact_if_remote(
+        output: redactor.output(
             Output {
                 status,
                 stdout,
                 stderr: captured,
             },
-            declared,
+            stdout_truncated,
+            stderr_truncated || cancelled,
         ),
         cancelled,
     })
@@ -781,11 +876,15 @@ const MAX_PENDING_RECORD: usize = 64 * 1024;
 
 /// Split `pending` on `\r` / `\n` and hand each complete record to `on_line`,
 /// leaving any trailing partial record in the buffer.
-fn emit_records<F: FnMut(&str)>(pending: &mut Vec<u8>, on_line: &mut F) {
+fn emit_records<F: FnMut(&str)>(
+    pending: &mut Vec<u8>,
+    redactor: &crate::sandbox::network_exec::Redactor,
+    on_line: &mut F,
+) {
     let mut start = 0usize;
     for i in 0..pending.len() {
         if pending[i] == b'\r' || pending[i] == b'\n' {
-            emit_one(&pending[start..i], on_line);
+            emit_one(&pending[start..i], redactor, on_line);
             start = i + 1;
         }
     }
@@ -794,28 +893,45 @@ fn emit_records<F: FnMut(&str)>(pending: &mut Vec<u8>, on_line: &mut F) {
     }
 }
 
-/// One record, redacted, skipped if it is empty after trimming.
-fn emit_one<F: FnMut(&str)>(record: &[u8], on_line: &mut F) {
-    let text = String::from_utf8_lossy(record);
-    let text = text.trim();
-    if text.is_empty() {
-        return;
-    }
-    on_line(&crate::sandbox::network_exec::redact_url_userinfo(text));
+/// Flush an over-long, undelimited `pending` as one record, keeping back the
+/// redactor's carry so a supplied credential cannot be cut in two (#899).
+fn flush_oversized<F: FnMut(&str)>(
+    pending: &mut Vec<u8>,
+    redactor: &crate::sandbox::network_exec::Redactor,
+    on_line: &mut F,
+) {
+    let (emit, keep) = redactor.split_for_flush(std::mem::take(pending));
+    *pending = keep;
+    emit_one(&emit, redactor, on_line);
 }
 
-/// Drain a child's stdout to EOF under the same cap as [`drain_stderr`].
-async fn drain_stdout(mut stdout: tokio::process::ChildStdout) -> Vec<u8> {
+/// One record, redacted, skipped if it is empty after trimming.
+fn emit_one<F: FnMut(&str)>(
+    record: &[u8],
+    redactor: &crate::sandbox::network_exec::Redactor,
+    on_line: &mut F,
+) {
+    if let Some(text) = redactor.record(record) {
+        on_line(&text);
+    }
+}
+
+/// Drain a child's stdout to EOF under the same cap as [`drain_stderr`],
+/// reporting whether the cap cut anything off (#899: a cut can land inside a
+/// supplied credential, which the redactor then has to know about).
+async fn drain_stdout(mut stdout: tokio::process::ChildStdout) -> (Vec<u8>, bool) {
     let mut kept: Vec<u8> = Vec::new();
+    let mut truncated = false;
     let mut chunk = vec![0u8; 8 * 1024];
     loop {
         match stdout.read(&mut chunk).await {
-            Ok(0) | Err(_) => return kept,
+            Ok(0) | Err(_) => return (kept, truncated),
             Ok(read) => {
-                if kept.len() < STDERR_CAPTURE_CAP {
-                    let room = STDERR_CAPTURE_CAP - kept.len();
-                    kept.extend_from_slice(&chunk[..read.min(room)]);
+                let room = STDERR_CAPTURE_CAP.saturating_sub(kept.len());
+                if read > room {
+                    truncated = true;
                 }
+                kept.extend_from_slice(&chunk[..read.min(room)]);
             }
         }
     }
@@ -1607,8 +1723,282 @@ mod tests {
     fn split(bytes: &[u8]) -> (Vec<String>, Vec<u8>) {
         let mut pending = bytes.to_vec();
         let mut out = Vec::new();
-        emit_records(&mut pending, &mut |r: &str| out.push(r.to_string()));
+        emit_records(&mut pending, &no_credential(), &mut |r: &str| {
+            out.push(r.to_string())
+        });
         (out, pending)
+    }
+
+    /// The credentialless redactor every pre-#899 streamed run used.
+    fn no_credential() -> crate::sandbox::network_exec::Redactor {
+        crate::sandbox::network_exec::Redactor::for_need(crate::sandbox::NetworkNeed::Remote)
+    }
+
+    /// #899: a forced flush of an over-long record can land anywhere, and
+    /// with a credential it must never land inside the credential. The
+    /// fixture places the credential so that it straddles the naive cut point
+    /// exactly; the paired leg shows the naive flush (no carry) really does
+    /// split it — otherwise the assertion would hold for any cut.
+    #[test]
+    fn an_oversized_flush_never_splits_a_supplied_credential() {
+        let token = format!("gvfake{}carry", "issue899");
+        let redactor = crate::sandbox::network_exec::Redactor::with_credential_for_test(&token);
+        let half = token.len() / 2;
+        let mut buf = vec![b'x'; MAX_PENDING_RECORD + 1 - half];
+        buf.extend_from_slice(&token.as_bytes()[..half]);
+        // Everything so far is one undelimited record ending mid-credential.
+        let mut pending = buf.clone();
+        let mut out: Vec<String> = Vec::new();
+        flush_oversized(&mut pending, &redactor, &mut |r: &str| {
+            out.push(r.to_string())
+        });
+        // The rest of the credential, then a delimiter.
+        pending.extend_from_slice(&token.as_bytes()[half..]);
+        pending.push(b'\n');
+        emit_records(&mut pending, &redactor, &mut |r: &str| {
+            out.push(r.to_string())
+        });
+        assert!(
+            out.iter()
+                .all(|r| !r.contains(&token[..half]) && !r.contains(&token[half..])),
+            "part of the credential reached the callback across {} records",
+            out.len()
+        );
+        assert!(
+            out.iter().any(|r| r.contains(MARKER)),
+            "the credential must have arrived whole, and been redacted whole"
+        );
+
+        // Paired negative: the same bytes with no carry split the credential.
+        let mut naive = buf;
+        let mut naive_out: Vec<String> = Vec::new();
+        flush_oversized(&mut naive, &no_credential(), &mut |r: &str| {
+            naive_out.push(r.to_string())
+        });
+        assert!(
+            naive_out.concat().ends_with(&token[..half]),
+            "without the carry, the first half is delivered alone"
+        );
+    }
+
+    /// The marker a supplied credential is replaced with (pinned in
+    /// `network_exec`'s `the_redaction_marker_contains_no_url_delimiter`).
+    const MARKER: &str = "[REDACTED-CREDENTIAL]";
+
+    /// Feed `input` through exactly the steps [`stream_spawned`]'s read loop
+    /// takes — append a read, [`emit_records`], [`flush_oversized`] past
+    /// [`MAX_PENDING_RECORD`], then the tail through `final_record` — `chunk`
+    /// bytes per read, and return every callback record in order.
+    fn drive(
+        redactor: &crate::sandbox::network_exec::Redactor,
+        input: &[u8],
+        chunk: usize,
+        cancelled: bool,
+    ) -> Vec<String> {
+        drive_reads(redactor, input, chunk, chunk, cancelled)
+    }
+
+    /// [`drive`] with the first read `first` bytes long, so a test can put
+    /// the forced-flush cut (the end of the first read past
+    /// [`MAX_PENDING_RECORD`]) at an exact position.
+    fn drive_reads(
+        redactor: &crate::sandbox::network_exec::Redactor,
+        input: &[u8],
+        first: usize,
+        chunk: usize,
+        cancelled: bool,
+    ) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut pending: Vec<u8> = Vec::new();
+        let (head, tail) = input.split_at(first.min(input.len()));
+        for read in std::iter::once(head).chain(tail.chunks(chunk)) {
+            pending.extend_from_slice(read);
+            emit_records(&mut pending, redactor, &mut |r: &str| {
+                out.push(r.to_string())
+            });
+            if pending.len() > MAX_PENDING_RECORD {
+                flush_oversized(&mut pending, redactor, &mut |r: &str| {
+                    out.push(r.to_string())
+                });
+            }
+        }
+        if !pending.is_empty() {
+            if let Some(text) = redactor.final_record(&pending, cancelled) {
+                out.push(text);
+            }
+        }
+        out
+    }
+
+    /// A fake credential whose alphabet (lowercase `g`–`w`, digits) is
+    /// disjoint from the `A` filler, the `x` terminator and the marker's
+    /// uppercase letters and punctuation — so after removing markers, **any**
+    /// surviving credential byte is a leak, whatever fragment it is part of.
+    fn disjoint_token(shape: &str) -> String {
+        format!("{shape}{}", std::process::id())
+    }
+
+    /// Everything the callbacks received, joined (what an operation record
+    /// or a UI log line concatenation would show), with markers removed.
+    fn joined_without_markers(out: &[String]) -> String {
+        out.concat().replace(MARKER, "")
+    }
+
+    fn assert_no_credential_byte(out: &[String], token: &str, case: &str) {
+        let joined = joined_without_markers(out);
+        assert!(
+            !out.concat().contains(token),
+            "{case}: the whole credential reached the joined callbacks"
+        );
+        assert!(
+            joined.bytes().all(|b| b == b'A' || b == b'x'),
+            "{case}: a credential fragment reached the callbacks \
+             ({} records, {} non-filler bytes)",
+            out.len(),
+            joined.bytes().filter(|b| *b != b'A' && *b != b'x').count()
+        );
+    }
+
+    /// #899 review R1, the reviewer's own counterexample: `cap` filler bytes,
+    /// then the credential, then one more byte, with no delimiter. The old
+    /// fixed carry (`len - 1` bytes) cut *through* the complete credential
+    /// whenever the flush fired with fewer than `len - 1` bytes after it, and
+    /// the joined callbacks reconstructed it. Run at several read sizes,
+    /// including the production one and one that is not a power of two.
+    #[test]
+    fn the_reviewers_cap_secret_x_case_never_reconstructs_the_credential() {
+        let token = disjoint_token("ghpqrstuvw");
+        let redactor = crate::sandbox::network_exec::Redactor::with_credential_for_test(&token);
+        let mut input = vec![b'A'; MAX_PENDING_RECORD];
+        input.extend_from_slice(token.as_bytes());
+        input.push(b'x');
+        for chunk in [READ_CHUNK, 4096, 1000, 977, input.len()] {
+            let out = drive(&redactor, &input, chunk, false);
+            assert_no_credential_byte(&out, &token, &format!("chunk {chunk}"));
+            assert_eq!(
+                out.concat().matches(MARKER).count(),
+                1,
+                "chunk {chunk}: the credential is replaced exactly once"
+            );
+        }
+    }
+
+    /// The read plans the boundary sweeps use: a first read of exactly
+    /// `MAX_PENDING_RECORD + 1` (or `+ 3`) bytes puts the forced-flush cut at
+    /// a known position, so sweeping the credential's start offset puts the
+    /// cut at **every** offset inside it; the plain plans are the production
+    /// read size and an unaligned one.
+    const READ_PLANS: [(usize, usize); 5] = [
+        (MAX_PENDING_RECORD + 1, READ_CHUNK),
+        (MAX_PENDING_RECORD + 1, 7),
+        (MAX_PENDING_RECORD + 3, 1000),
+        (READ_CHUNK, READ_CHUNK),
+        (1000, 1000),
+    ];
+
+    /// #899 review R1: every credential start offset around the forced-flush
+    /// cut, under several read plans, undelimited, `x`-terminated and
+    /// newline-terminated. The paired negative proves the sweep really does
+    /// cut through the credential: without a credential-aware split, the same
+    /// inputs deliver it in two records neither of which contains it — at
+    /// every interior cut position (`len - 1` of them per cut-placing plan).
+    #[test]
+    fn no_flush_boundary_position_lets_a_credential_fragment_through() {
+        let token = disjoint_token("ghjkmnpqrstuvw");
+        let redactor = crate::sandbox::network_exec::Redactor::with_credential_for_test(&token);
+        let mut split_without_redactor = 0usize;
+        let lo = MAX_PENDING_RECORD - token.len() - 2;
+        let hi = MAX_PENDING_RECORD + token.len() + 2;
+        for start in lo..=hi {
+            for terminator in [&b"x"[..], &b"x\n"[..], &b""[..]] {
+                let mut input = vec![b'A'; start];
+                input.extend_from_slice(token.as_bytes());
+                input.extend_from_slice(terminator);
+                for (first, chunk) in READ_PLANS {
+                    let case =
+                        format!("start {start}, first {first}, chunk {chunk}, tail {terminator:?}");
+                    assert_no_credential_byte(
+                        &drive_reads(&redactor, &input, first, chunk, false),
+                        &token,
+                        &case,
+                    );
+
+                    let plain = drive_reads(&no_credential(), &input, first, chunk, false);
+                    let whole = plain.concat().contains(&token);
+                    if whole && !plain.iter().any(|r| r.contains(&token)) {
+                        split_without_redactor += 1;
+                    }
+                }
+            }
+        }
+        // Two cut-placing first reads (`+1`, `+3`; the `+1` one under two
+        // chunk sizes), each cutting through the credential at `len - 1`
+        // start offsets, for each of three terminators.
+        assert!(
+            split_without_redactor >= 3 * 3 * (token.len() - 1),
+            "the sweep cut through the credential only {split_without_redactor} \
+             times, so it does not cover every interior cut position"
+        );
+    }
+
+    /// #899 review R1, self-overlap: a credential whose prefix recurs inside
+    /// it (`zq` / `zqzq…`). The kept-back suffix must be the **longest**
+    /// alignment, or an occurrence that starts at an earlier alignment is
+    /// emitted half before the cut. Swept across the boundary like the test
+    /// above, so the cut lands at every alignment.
+    #[test]
+    fn a_self_overlapping_credential_is_never_split_by_a_flush() {
+        // "ghgh…gh" then a distinct tail: every even-length prefix recurs.
+        let token = format!("ghghghghgh{}", std::process::id());
+        let redactor = crate::sandbox::network_exec::Redactor::with_credential_for_test(&token);
+        for start in (MAX_PENDING_RECORD - token.len() - 2)..=(MAX_PENDING_RECORD + 2) {
+            // A false start ("ghgh") right before the real credential makes
+            // the stream itself self-overlap, not just the token.
+            let mut input = vec![b'A'; start];
+            input.extend_from_slice(b"ghgh");
+            input.extend_from_slice(token.as_bytes());
+            input.push(b'x');
+            for (first, chunk) in READ_PLANS {
+                let out = drive_reads(&redactor, &input, first, chunk, false);
+                let joined = joined_without_markers(&out);
+                assert!(
+                    !out.concat().contains(&token),
+                    "start {start}: whole credential leaked"
+                );
+                // The false start is ordinary text and may survive; nothing
+                // past it may. Exactly "ghgh" of non-filler bytes remains.
+                let residue: String = joined.chars().filter(|c| *c != 'A' && *c != 'x').collect();
+                assert_eq!(
+                    residue, "ghgh",
+                    "start {start}, first {first}, chunk {chunk}: fragment leaked"
+                );
+            }
+        }
+    }
+
+    /// #899 review R1, the cut tail: a cancel stops reading mid-credential,
+    /// so the final record ends in a proper prefix of it. With `cancelled`
+    /// that prefix is replaced; the paired leg shows the same tail at a
+    /// natural EOF (`cancelled == false`) is delivered as written, so the flag
+    /// — not some unrelated rule — is what removed it.
+    #[test]
+    fn a_cancelled_tail_loses_a_trailing_credential_prefix() {
+        let token = disjoint_token("ghjkmnpq");
+        let redactor = crate::sandbox::network_exec::Redactor::with_credential_for_test(&token);
+        for k in 1..token.len() {
+            for filler in [10usize, MAX_PENDING_RECORD - 3, MAX_PENDING_RECORD + 5] {
+                let mut input = vec![b'A'; filler];
+                input.extend_from_slice(&token.as_bytes()[..k]);
+                let cut = drive(&redactor, &input, READ_CHUNK, true);
+                assert_no_credential_byte(&cut, &token, &format!("cancel, k {k}, filler {filler}"));
+
+                let eof = drive(&redactor, &input, READ_CHUNK, false);
+                assert!(
+                    eof.concat().ends_with(&token[..k]),
+                    "k {k}: a natural EOF tail is ordinary text and is kept"
+                );
+            }
+        }
     }
 
     /// M2.20c (#229), the "records, not lines" claim: git separates progress
@@ -1645,13 +2035,17 @@ mod tests {
     fn a_partial_record_is_held_until_its_delimiter_arrives() {
         let mut pending = b"Receiving objects:  66% (80/120)\rReceiving objec".to_vec();
         let mut out: Vec<String> = Vec::new();
-        emit_records(&mut pending, &mut |r: &str| out.push(r.to_string()));
+        emit_records(&mut pending, &no_credential(), &mut |r: &str| {
+            out.push(r.to_string())
+        });
         assert_eq!(out, vec!["Receiving objects:  66% (80/120)".to_string()]);
         assert_eq!(pending, b"Receiving objec");
 
         pending.extend_from_slice(b"ts:  67% (81/120)\r");
         out.clear();
-        emit_records(&mut pending, &mut |r: &str| out.push(r.to_string()));
+        emit_records(&mut pending, &no_credential(), &mut |r: &str| {
+            out.push(r.to_string())
+        });
         assert_eq!(out, vec!["Receiving objects:  67% (81/120)".to_string()]);
         assert!(pending.is_empty());
     }

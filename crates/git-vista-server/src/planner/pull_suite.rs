@@ -840,6 +840,55 @@ async fn an_uncancelled_pull_under_the_same_plumbing_does_integrate() {
     assert_eq!(parents(&repo, "HEAD"), 2, "…as a merge, in this case");
 }
 
+/// #899: Pull's fetch step is `planner::fetch::run_fetch`, so the saved
+/// credential reaches it too. Two legs over one authenticating loopback
+/// remote and one diverged repository:
+///
+/// 1. no saved credential — the pull stops at its fetch with an explicit
+///    `AuthenticationFailed` and integrates nothing;
+/// 2. the credential installed — the remote counts the authenticated
+///    request, and the pull fetches and merges the upstream tip.
+///
+/// Leg 1 is what makes leg 2 mean something: the remote really refuses an
+/// unauthenticated pull.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pull_fetches_through_the_saved_credential_and_integrates() {
+    use super::fetch_suite::{
+        fake_credential, loopback_scope, serve_upstream_over_http, RemoteMode,
+    };
+
+    let (_dir, repo) = diverged_repo("mine.txt");
+    let credential = fake_credential("pull");
+    let remote = serve_upstream_over_http(&repo, RemoteMode::RequireCredential, &credential);
+    let before = out(&repo, &["rev-parse", "HEAD"]);
+    let upstream_tip = out(&repo.join("upstream.git"), &["rev-parse", "main"]);
+    let bounded = |repo: PathBuf| async move {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            pipeline(&repo, pull_op(MergeStrategy::Merge)),
+        )
+        .await
+        .expect("the pull must finish — a hang means Git waited on a prompt")
+    };
+
+    let (status, body) = bounded(repo.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let error: PullError = serde_json::from_str(&body).unwrap();
+    assert_eq!(error.kind, PullFailureKind::AuthenticationFailed, "{body}");
+    assert_eq!(out(&repo, &["rev-parse", "HEAD"]), before);
+    assert_eq!(remote.presented(), 0);
+
+    let _installed = super::fetch::test_credential::install(&repo, &credential, &loopback_scope());
+    let (status, body) = bounded(repo.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(remote.authorised() > 0, "the remote never authenticated");
+    assert!(!body.contains(&credential), "{body}");
+    let merged = out(&repo, &["rev-parse", "HEAD"]);
+    assert_eq!(parents(&repo, &merged), 2, "a merge-strategy pull merges");
+    assert!(reachable(&repo, &upstream_tip, &merged));
+    assert!(reachable(&repo, &before, &merged));
+}
+
 // ---------------------------------------------------------------------------
 // The sandbox tier the two halves run in
 // ---------------------------------------------------------------------------
